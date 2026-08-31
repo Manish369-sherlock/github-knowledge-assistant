@@ -11,9 +11,13 @@ interface ConversationMessage {
 
 const HF_TOKEN = process.env.HF_TOKEN;
 
-if (!HF_TOKEN) {
-  throw new Error("HF_TOKEN is not configured");
-}
+/**
+ * External answer generation is optional and disabled by default. The
+ * repository-grounded fallback remains available with no Hugging Face token
+ * or credits.
+ */
+const ENABLE_HF_GENERATION =
+  process.env.ENABLE_HF_GENERATION === "true";
 
 const HF_MODEL =
   process.env.HF_MODEL ||
@@ -143,15 +147,26 @@ const buildRepositoryFallback = (
       )
     );
 
+  const codeIdentifiers =
+    meaningfulIdentifiers.filter(
+      (identifier) =>
+        /[A-Z_$]/.test(identifier),
+    );
+
+  const retrievalIdentifiers =
+    codeIdentifiers.length > 0
+      ? codeIdentifiers
+      : meaningfulIdentifiers;
+
   const identifierChunks =
-    meaningfulIdentifiers.length > 0
+    retrievalIdentifiers.length > 0
       ? chunks.filter((chunk) => {
           const content =
             chunk.content.toLowerCase();
           const path =
             chunk.path.toLowerCase();
 
-          return meaningfulIdentifiers.some(
+          return retrievalIdentifiers.some(
             (identifier) => {
               const token =
                 identifier.toLowerCase();
@@ -202,7 +217,7 @@ const buildRepositoryFallback = (
         let score = chunk.score;
         let bestScore = best.score;
 
-        for (const identifier of meaningfulIdentifiers) {
+        for (const identifier of retrievalIdentifiers) {
           const token =
             identifier.toLowerCase();
 
@@ -240,6 +255,83 @@ const buildRepositoryFallback = (
     normalizeContext(
       targetedChunk.content
     );
+
+  /**
+   * Flow questions need the implementation body, which can continue beyond
+   * the chunk containing the declaration. searchRepository provides that
+   * bounded neighbor window in source order; present it as one excerpt.
+   */
+  const asksFlow =
+    /\b(?:how|explain|describe)\b.*\b(?:flow|process|work|works)\b|\bupdate flow\b/
+      .test(normalizedQuestion);
+
+  if (
+    asksFlow &&
+    meaningfulIdentifiers.length > 0
+  ) {
+    const implementationChunk =
+      chunks.find((chunk) =>
+        meaningfulIdentifiers.some(
+          (identifier) =>
+            new RegExp(
+              `\\bfunction\\s+${escapeRegex(identifier)}(?:\\s*<[^>\\n]*>)?\\s*\\(`,
+              "i",
+            ).test(chunk.content),
+        ),
+      );
+
+    if (implementationChunk) {
+      const flowContext =
+        chunks
+          .filter(
+            (chunk) =>
+              chunk.path ===
+                implementationChunk.path &&
+              chunk.chunkIndex >=
+                implementationChunk.chunkIndex &&
+              chunk.chunkIndex <=
+                implementationChunk.chunkIndex + 2,
+          )
+          .sort(
+            (a, b) =>
+              a.chunkIndex - b.chunkIndex,
+          )
+          .map((chunk) =>
+            normalizeContext(chunk.content),
+          )
+          .join("\n");
+
+      const declarationIndex =
+        flowContext.search(
+          new RegExp(
+            `\\bfunction\\s+(?:${meaningfulIdentifiers
+              .map(escapeRegex)
+              .join("|")})(?:\\s*<[^>\\n]*>)?\\s*\\(`,
+            "i",
+          ),
+        );
+
+      const excerpt =
+        flowContext
+          .slice(
+            Math.max(0, declarationIndex),
+            Math.max(0, declarationIndex) + 3500,
+          )
+          .trim();
+
+      return [
+        `The implementation begins in \`${implementationChunk.path}\`, chunk ${implementationChunk.chunkIndex}, and continues through the adjacent retrieved chunks.`,
+        "",
+        "Relevant repository code:",
+        "",
+        "```javascript",
+        excerpt,
+        "```",
+        "",
+        "The external answer-generation model is disabled, so this response is limited to retrieved repository evidence.",
+      ].join("\n");
+    }
+  }
 
   /**
    * BASE QUEUE QUESTIONS
@@ -287,8 +379,13 @@ const buildRepositoryFallback = (
     /\b(where|defined|definition|located|location)\b/
       .test(normalizedQuestion);
 
+  const asksCallers =
+    /\b(called|callers?|used|usage|invoked|invocation)\b/
+      .test(normalizedQuestion);
+
   if (
     asksWhere &&
+    !asksCallers &&
     meaningfulIdentifiers.length > 0
   ) {
     const target =
@@ -315,27 +412,43 @@ const buildRepositoryFallback = (
 
   if (
     asksParameters &&
-    meaningfulIdentifiers.length > 0
+    retrievalIdentifiers.length > 0
   ) {
     const target =
-      meaningfulIdentifiers.find(
+      retrievalIdentifiers.find(
         (identifier) =>
-          content
-            .toLowerCase()
-            .includes(
-              identifier.toLowerCase()
-            )
+          chunks.some(
+            (chunk) =>
+              new RegExp(
+                `\\bfunction\\s+${escapeRegex(identifier)}(?:\\s*<[^>\\n]*>)?\\s*\\(`,
+                "i",
+              ).test(chunk.content),
+          ),
       );
 
     if (target) {
+      const declarationChunk =
+        chunks.find((chunk) =>
+          new RegExp(
+            `\\bfunction\\s+${escapeRegex(target)}(?:\\s*<[^>\\n]*>)?\\s*\\(`,
+            "i",
+          ).test(chunk.content),
+        );
+
+      if (!declarationChunk) {
+        return `I found references to \`${target}\`, but not its declaration in the retrieved repository context.`;
+      }
+
       const declarationPattern =
         new RegExp(
-          `(?:function\\s+${escapeRegex(target)}|${escapeRegex(target)}\\s*=)`,
+          `(?:function\\s+${escapeRegex(target)}(?:\\s*<[^>\\n]*>)?|${escapeRegex(target)}\\s*=)`,
           "i"
         );
 
       const lines =
-        content.split("\n");
+        normalizeContext(
+          declarationChunk.content,
+        ).split("\n");
 
       const declarationIndex =
         lines.findIndex((line) =>
@@ -356,7 +469,7 @@ const buildRepositoryFallback = (
             .trim();
 
         return [
-          `The retrieved repository context shows \`${target}\` in \`${targetedChunk.path}\`.`,
+          `The retrieved repository context shows \`${target}\` in \`${declarationChunk.path}\`.`,
           "",
           "Relevant code:",
           "",
@@ -364,7 +477,7 @@ const buildRepositoryFallback = (
           declaration,
           "```",
           "",
-          `This information comes from chunk ${targetedChunk.chunkIndex} of the indexed repository.`,
+          `This information comes from chunk ${declarationChunk.chunkIndex} of the indexed repository.`,
         ].join("\n");
       }
     }
@@ -402,16 +515,12 @@ const buildRepositoryFallback = (
   /**
    * CALL-SITE QUESTIONS
    */
-  const asksCallers =
-    /\b(called|callers?|used|usage|invoked|invocation)\b/
-      .test(normalizedQuestion);
-
   if (
     asksCallers &&
-    meaningfulIdentifiers.length > 0
+    retrievalIdentifiers.length > 0
   ) {
     const target =
-      meaningfulIdentifiers.find(
+      retrievalIdentifiers.find(
         (identifier) =>
           content
             .toLowerCase()
@@ -439,7 +548,7 @@ const buildRepositoryFallback = (
 
       const definitionPattern =
         new RegExp(
-          `function\\s+${escaped}\\s*\\(`,
+          `function\\s+${escaped}(?:\\s*<[^>\\n]*>)?\\s*\\(`,
           "i"
         );
 
@@ -527,6 +636,16 @@ export const generateRepositoryAnswer =
       return (
         "I could not find relevant information " +
         "in the indexed repository."
+      );
+    }
+
+    if (
+      !ENABLE_HF_GENERATION ||
+      !HF_TOKEN
+    ) {
+      return buildRepositoryFallback(
+        question,
+        chunks,
       );
     }
 

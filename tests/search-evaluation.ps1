@@ -45,6 +45,7 @@ $tests = @(
 )
 
 $results = @()
+$conversationHistory = @()
 
 foreach ($test in $tests) {
 
@@ -60,6 +61,7 @@ foreach ($test in $tests) {
             repositoryId = $repositoryId
             query = $test.Query
             limit = 5
+            conversationHistory = $conversationHistory
         } | ConvertTo-Json -Compress
 
         $response = Invoke-RestMethod `
@@ -92,6 +94,17 @@ foreach ($test in $tests) {
             SourcesReturned = @($response.sources).Count
             AnswerHasSourcesFooter = $hasSourcesFooter
         }
+
+        $conversationHistory += @(
+            @{
+                role = "user"
+                content = $test.Query
+            },
+            @{
+                role = "assistant"
+                content = $response.answer
+            }
+        )
 
     }
     catch {

@@ -212,7 +212,8 @@ export default function Home() {
 
           <p className="mt-4 max-w-2xl text-lg text-slate-400">
             Connect a GitHub repository, index its codebase, and
-            ask questions using semantic search and Gemini.
+            ask questions using local semantic search and
+            repository-grounded answers.
           </p>
         </header>
 

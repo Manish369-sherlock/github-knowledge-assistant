@@ -38,6 +38,7 @@ type RetrievalIntent =
 
 const MAX_CONTEXT_CHUNKS = 20;
 const NEIGHBOR_PENALTY = 0.01;
+const FLOW_NEIGHBOR_DISTANCE = 2;
 
 /**
  * Normalize whitespace without destroying source-code structure.
@@ -318,7 +319,7 @@ const containsDefinition = (
 
   const patterns = [
     regex(
-      String.raw`\bfunction\s+${escaped}\s*\(`,
+      String.raw`\bfunction\s+${escaped}(?:\s*<[^>\n]*>)?\s*\(`,
       "i",
     ),
 
@@ -447,7 +448,7 @@ const containsParameterEvidence = (
 
   const patterns = [
     regex(
-      String.raw`\bfunction\s+${escaped}\s*\([^)]*\)`,
+      String.raw`\bfunction\s+${escaped}(?:\s*<[^>\n]*>)?\s*\([^)]*\)`,
       "is",
     ),
 
@@ -1335,7 +1336,7 @@ export const searchRepository = async (
    * 8. Rank primary candidates
    * --------------------------------------------------
    */
-  const rankedPrimary =
+  const rankedCandidates =
     Array.from(
       candidates.values(),
     )
@@ -1382,14 +1383,38 @@ export const searchRepository = async (
             b.chunkIndex
           );
         },
-      )
-      .slice(
-        0,
-        Math.min(
-          resultLimit * 2,
-          20,
-        ),
       );
+
+  /**
+   * A concrete flow question needs a contiguous implementation window, not a
+   * mixture of the function definition and later call sites. The definition
+   * anchors that window; adjacent chunks contain the body when a function
+   * crosses a chunk boundary.
+   */
+  const flowDefinitions =
+    intent === "flow"
+      ? rankedCandidates.filter(
+          (candidate) =>
+            identifiers.some(
+              (identifier) =>
+                containsDefinition(
+                  candidate.content,
+                  identifier,
+                ),
+            ),
+        )
+      : [];
+
+  const rankedPrimary =
+    flowDefinitions.length > 0
+      ? flowDefinitions.slice(0, 1)
+      : rankedCandidates.slice(
+          0,
+          Math.min(
+            resultLimit * 2,
+            20,
+          ),
+        );
 
   if (
     rankedPrimary.length === 0
@@ -1444,52 +1469,46 @@ export const searchRepository = async (
         primary.score,
     });
 
-    const previousChunk =
-      allVectors.find(
-        (document) =>
-          document.path ===
-            primary.path &&
-          document.chunkIndex ===
-            primary.chunkIndex - 1,
-      );
+    const neighborDistance =
+      intent === "flow" &&
+      flowDefinitions.length > 0
+        ? FLOW_NEIGHBOR_DISTANCE
+        : 1;
 
-    if (
-      previousChunk
+    for (
+      let distance = 1;
+      distance <= neighborDistance;
+      distance++
     ) {
-      addResult({
-        ...previousChunk,
-        score:
-          primary.score -
-          NEIGHBOR_PENALTY,
-        isPrimary: false,
-        sourceScore:
-          primary.sourceScore ||
-          primary.score,
-      });
-    }
+      for (
+        const neighborIndex of [
+          primary.chunkIndex - distance,
+          primary.chunkIndex + distance,
+        ]
+      ) {
+        const neighbor =
+          allVectors.find(
+            (document) =>
+              document.path ===
+                primary.path &&
+              document.chunkIndex ===
+                neighborIndex,
+          );
 
-    const nextChunk =
-      allVectors.find(
-        (document) =>
-          document.path ===
-            primary.path &&
-          document.chunkIndex ===
-            primary.chunkIndex + 1,
-      );
-
-    if (
-      nextChunk
-    ) {
-      addResult({
-        ...nextChunk,
-        score:
-          primary.score -
-          NEIGHBOR_PENALTY,
-        isPrimary: false,
-        sourceScore:
-          primary.sourceScore ||
-          primary.score,
-      });
+        if (neighbor) {
+          addResult({
+            ...neighbor,
+            score:
+              primary.score -
+              NEIGHBOR_PENALTY *
+                distance,
+            isPrimary: false,
+            sourceScore:
+              primary.sourceScore ||
+              primary.score,
+          });
+        }
+      }
     }
   }
 
