@@ -8,6 +8,16 @@ const IGNORED_DIRECTORIES = [
   ".cache/",
   "vendor/",
   "target/",
+  "out/",
+  "storybook-static/",
+  "**snapshots**/",
+  "generated/",
+  "fixtures/",
+  "examples/",
+  "**tests**/",
+  "tests/",
+  "test/",
+  "mocks/",
 ];
 
 const IGNORED_FILES = [
@@ -34,6 +44,10 @@ const SUPPORTED_EXTENSIONS = [
   ".swift",
   ".kt",
   ".kts",
+  ".mjs",
+  ".cjs",
+  ".mts",
+  ".cts",
   ".md",
 ];
 
@@ -72,20 +86,24 @@ const IMPORTANT_DIRECTORIES = [
   "components/",
   "utils/",
   "config/",
-  "docs/",
   "packages/",
   "compiler/",
-  "scripts/",
 ];
 
 const LOWER_PRIORITY_DIRECTORIES = [
-  "tests/",
-  "test/",
-  "__tests__/",
-  "fixtures/",
-  "examples/",
   "scripts/",
+  "docs/",
 ];
+
+const isSourceCodeFile = (path: string) =>
+  SUPPORTED_EXTENSIONS.some(
+    (extension) =>
+      extension !== ".md" &&
+      path.endsWith(extension)
+  );
+
+const isDocumentationFile = (path: string) =>
+  path.endsWith(".md");
 
 const isPathInsideDirectory = (
   path: string,
@@ -97,36 +115,200 @@ const isPathInsideDirectory = (
   );
 };
 
-export const filterRepositoryTree = (tree: any[]) => {
+/**
+ * Files that should be indexed whenever they exist.
+ *
+ * These are particularly important for repository
+ * architecture and implementation questions.
+ */
+const MANDATORY_ARCHITECTURE_PATTERNS = [
+  "reactfiberhooks",
+  "reacthooks",
+  "reactfiberreconciler",
+  "reactfiberworkloop",
+  "reactfiber",
+  "reconciler",
+  "runtime",
+  "entry",
+  "main",
+  "index",
+];
+
+/**
+ * Determine whether a file is an important
+ * architectural implementation file.
+ */
+const isMandatoryArchitectureFile = (
+  path: string
+) => {
+  const normalizedPath = path.toLowerCase();
+  const fileName =
+    normalizedPath.split("/").pop() || "";
+
+  return MANDATORY_ARCHITECTURE_PATTERNS.some(
+    (pattern) =>
+      fileName.includes(pattern)
+  );
+};
+
+const getSourceArea = (path: string) => {
+  const parts = path.split("/");
+
+  if (
+    parts[0] === "packages" &&
+    parts[1]
+  ) {
+    return `packages/${parts[1]}`;
+  }
+
+  if (
+    parts[0] === "compiler" &&
+    parts[1]
+  ) {
+    return `compiler/${parts[1]}`;
+  }
+
+  return parts[0] || path;
+};
+
+const selectDiverseSourceFiles = (
+  files: Array<{ path: string }>,
+  limit: number
+) => {
+  const filesByArea = new Map<
+    string,
+    typeof files
+  >();
+
+  for (const file of files) {
+    const area = getSourceArea(file.path);
+
+    const areaFiles =
+      filesByArea.get(area) ?? [];
+
+    areaFiles.push(file);
+
+    filesByArea.set(
+      area,
+      areaFiles
+    );
+  }
+
+  const selected: typeof files = [];
+
+  let offset = 0;
+
+  while (selected.length < limit) {
+    let addedFile = false;
+
+    for (
+      const areaFiles of filesByArea.values()
+    ) {
+      const file = areaFiles[offset];
+
+      if (
+        file &&
+        selected.length < limit
+      ) {
+        selected.push(file);
+        addedFile = true;
+      }
+    }
+
+    if (!addedFile) {
+      break;
+    }
+
+    offset++;
+  }
+
+  return selected;
+};
+
+export const filterRepositoryTree = (
+  tree: any[]
+) => {
   return tree.filter((item) => {
     if (item.type !== "blob") {
       return false;
     }
 
-    const path = String(item.path).toLowerCase();
+    const path = String(
+      item.path
+    ).toLowerCase();
+
     const fileName =
       path.split("/").pop() || "";
 
+    /*
+     * Ignore directories.
+     */
     const isIgnoredDirectory =
-      IGNORED_DIRECTORIES.some((directory) =>
-        path.includes(directory)
+      IGNORED_DIRECTORIES.some(
+        (directory) =>
+          path.includes(directory)
       );
 
     if (isIgnoredDirectory) {
       return false;
     }
 
-    if (IGNORED_FILES.includes(fileName)) {
+    /*
+     * Ignore lock files.
+     */
+    if (
+      IGNORED_FILES.includes(fileName)
+    ) {
+      return false;
+    }
+
+    /*
+     * Ignore generated/minified files.
+     */
+    if (
+      fileName.endsWith(".min.js") ||
+      fileName.endsWith(".min.css") ||
+      fileName.endsWith(".map") ||
+      fileName.endsWith(".bundle.js")
+    ) {
+      return false;
+    }
+
+    /*
+     * Ignore test/spec files.
+     */
+    if (
+      fileName.includes(".test.") ||
+      fileName.includes(".spec.") ||
+      fileName.includes("_test.") ||
+      fileName.includes(".stories.")
+    ) {
+      return false;
+    }
+
+    /*
+     * Ignore test directories that weren't
+     * caught above.
+     */
+    if (
+      path.includes("/__tests__/") ||
+      path.includes("/tests/") ||
+      path.includes("/test/") ||
+      path.includes("/fixtures/")
+    ) {
       return false;
     }
 
     const isSupportedSourceFile =
-      SUPPORTED_EXTENSIONS.some((extension) =>
-        path.endsWith(extension)
+      SUPPORTED_EXTENSIONS.some(
+        (extension) =>
+          path.endsWith(extension)
       );
 
     const isImportantConfigFile =
-      IMPORTANT_CONFIG_FILES.includes(fileName);
+      IMPORTANT_CONFIG_FILES.includes(
+        fileName
+      );
 
     return (
       isSupportedSourceFile ||
@@ -137,213 +319,443 @@ export const filterRepositoryTree = (tree: any[]) => {
 
 export const selectRepositoryFiles = (
   files: any[],
-  maxFiles = 200
+  maxFiles = 100
 ) => {
-  const scoredFiles = files.map((file) => {
-    const path = String(file.path).toLowerCase();
-    const fileName =
-      path.split("/").pop() || "";
+  const scoredFiles = files.map(
+    (file) => {
+      const path = String(
+        file.path
+      ).toLowerCase();
 
-    let score = 0;
+      const fileName =
+        path.split("/").pop() || "";
 
-    /*
-     * ------------------------------------------------
-     * 1. Repository-level documentation
-     * ------------------------------------------------
-     */
+      const isSourceFile =
+        isSourceCodeFile(path);
 
-    if (
-      IMPORTANT_DOCUMENTATION_FILES.includes(
-        fileName
-      )
-    ) {
-      score += 200;
-    }
+      const isDocumentation =
+        isDocumentationFile(path);
 
-    /*
-     * README files anywhere in the repository
-     */
+      const isMandatory =
+        isMandatoryArchitectureFile(
+          path
+        );
 
-    if (fileName === "readme.md") {
-      score += 180;
-    }
+      let score = 0;
 
-    /*
-     * ------------------------------------------------
-     * 2. Important configuration
-     * ------------------------------------------------
-     */
-
-    if (
-      IMPORTANT_CONFIG_FILES.includes(fileName)
-    ) {
-      score += 160;
-    }
-
-    /*
-     * Root-level configuration gets an additional
-     * boost because it usually describes the
-     * architecture of the repository.
-     */
-
-    if (
-      !path.includes("/") &&
-      IMPORTANT_CONFIG_FILES.includes(fileName)
-    ) {
-      score += 50;
-    }
-
-    /*
-     * ------------------------------------------------
-     * 3. Important architectural directories
-     * ------------------------------------------------
-     */
-
-    for (const directory of IMPORTANT_DIRECTORIES) {
-      if (
-        isPathInsideDirectory(
-          path,
-          directory
-        )
-      ) {
-        score += 60;
-      }
-    }
-
-    /*
-     * Packages and compiler are especially important
-     * for large monorepos such as React.
-     */
-
-    if (
-      isPathInsideDirectory(path, "packages/")
-    ) {
-      score += 45;
-    }
-
-    if (
-      isPathInsideDirectory(path, "compiler/")
-    ) {
-      score += 45;
-    }
-
-    /*
-     * ------------------------------------------------
-     * 4. Architecture-related filenames
-     * ------------------------------------------------
-     */
-
-    const architectureKeywords = [
-      "index",
-      "main",
-      "entry",
-      "config",
-      "architecture",
-      "runtime",
-      "compiler",
-      "api",
-      "core",
-    ];
-
-    for (const keyword of architectureKeywords) {
-      if (
-        fileName.includes(keyword)
-      ) {
-        score += 15;
-      }
-    }
-
-    /*
-     * ------------------------------------------------
-     * 5. Penalize low-value files
-     * ------------------------------------------------
-     */
-
-    for (
-      const directory of LOWER_PRIORITY_DIRECTORIES
-    ) {
-      if (
-        isPathInsideDirectory(
-          path,
-          directory
-        )
-      ) {
-        score -= 40;
-      }
-    }
-
-    /*
-     * Test files are useful, but they should not
-     * consume the majority of the indexing budget.
-     */
-
-    if (
-      path.includes(".test.") ||
-      path.includes(".spec.")
-    ) {
-      score -= 30;
-    }
-
-    /*
-     * ------------------------------------------------
-     * 6. Very large files
-     * ------------------------------------------------
-     */
-
-    if (
-      typeof file.size === "number" &&
-      file.size > 100000
-    ) {
-      score -= 50;
-    }
-
-    if (
-      typeof file.size === "number" &&
-      file.size > 300000
-    ) {
-      score -= 100;
-    }
-
-    /*
-     * ------------------------------------------------
-     * 7. Prefer files closer to repository root
-     * ------------------------------------------------
-     *
-     * Root-level files often contain architecture
-     * and project-level information.
-     */
-
-    const depth = path.split("/").length - 1;
-
-    if (depth === 0) {
-      score += 30;
-    } else if (depth === 1) {
-      score += 15;
-    }
-
-    return {
-      ...file,
-      score,
-    };
-  });
-
-  return scoredFiles
-    .sort((a, b) => {
-      if (b.score !== a.score) {
-        return b.score - a.score;
+      /*
+       * ------------------------------------------------
+       * 1. Mandatory architecture files
+       * ------------------------------------------------
+       *
+       * These receive a very large score so they
+       * survive repository-wide selection.
+       */
+      if (isMandatory) {
+        score += 1000;
       }
 
       /*
-       * If scores are equal, prefer smaller files.
-       * Smaller files generally give us more useful
-       * architectural coverage per embedding.
+       * Exact high-value React implementation files.
        */
+      if (
+        fileName ===
+        "reactfiberhooks.js"
+      ) {
+        score += 1000;
+      }
 
-      return (
-        (a.size || 0) -
-        (b.size || 0)
+      if (
+        fileName ===
+        "reacthooks.js"
+      ) {
+        score += 900;
+      }
+
+      if (
+        fileName ===
+        "reactfiberreconciler.js"
+      ) {
+        score += 900;
+      }
+
+      if (
+        fileName ===
+        "reactfiberworkloop.js"
+      ) {
+        score += 850;
+      }
+
+      /*
+       * ------------------------------------------------
+       * 2. Source code
+       * ------------------------------------------------
+       */
+      if (isSourceFile) {
+        score += 200;
+      }
+
+      /*
+       * Important implementation names.
+       */
+      if (
+        fileName.includes("hook")
+      ) {
+        score += 100;
+      }
+
+      if (
+        fileName.includes("runtime")
+      ) {
+        score += 80;
+      }
+
+      if (
+        fileName.includes("reconciler")
+      ) {
+        score += 80;
+      }
+
+      if (
+        fileName.includes("fiber")
+      ) {
+        score += 60;
+      }
+
+      /*
+       * ------------------------------------------------
+       * 3. Important directories
+       * ------------------------------------------------
+       */
+      for (
+        const directory of
+          IMPORTANT_DIRECTORIES
+      ) {
+        if (
+          isPathInsideDirectory(
+            path,
+            directory
+          )
+        ) {
+          score += 50;
+        }
+      }
+
+      /*
+       * React monorepo areas.
+       */
+      if (
+        path.startsWith("packages/")
+      ) {
+        score += 60;
+      }
+
+      if (
+        path.startsWith("compiler/")
+      ) {
+        score += 60;
+      }
+
+      /*
+       * ------------------------------------------------
+       * 4. Configuration
+       * ------------------------------------------------
+       */
+      if (
+        IMPORTANT_CONFIG_FILES.includes(
+          fileName
+        )
+      ) {
+        score += 180;
+      }
+
+      if (
+        !path.includes("/") &&
+        IMPORTANT_CONFIG_FILES.includes(
+          fileName
+        )
+      ) {
+        score += 80;
+      }
+
+      /*
+       * ------------------------------------------------
+       * 5. Documentation
+       * ------------------------------------------------
+       */
+      if (
+        IMPORTANT_DOCUMENTATION_FILES.includes(
+          fileName
+        )
+      ) {
+        score += 120;
+      }
+
+      if (
+        fileName === "readme.md"
+      ) {
+        score += 100;
+      }
+
+      if (isDocumentation) {
+        score -= 50;
+      }
+
+      /*
+       * ------------------------------------------------
+       * 6. Architecture keywords
+       * ------------------------------------------------
+       */
+      const architectureKeywords = [
+        "index",
+        "main",
+        "entry",
+        "config",
+        "architecture",
+        "runtime",
+        "compiler",
+        "api",
+        "core",
+        "server",
+        "client",
+      ];
+
+      for (
+        const keyword of
+          architectureKeywords
+      ) {
+        if (
+          fileName.includes(keyword)
+        ) {
+          score += 15;
+        }
+      }
+
+      /*
+       * ------------------------------------------------
+       * 7. Penalize low-value areas
+       * ------------------------------------------------
+       */
+      for (
+        const directory of
+          LOWER_PRIORITY_DIRECTORIES
+      ) {
+        if (
+          isPathInsideDirectory(
+            path,
+            directory
+          )
+        ) {
+          score -= 30;
+        }
+      }
+
+      /*
+       * ------------------------------------------------
+       * 8. Large files
+       * ------------------------------------------------
+       */
+      if (
+        typeof file.size === "number"
+      ) {
+        if (file.size > 100_000) {
+          score -= 50;
+        }
+
+        if (file.size > 300_000) {
+          score -= 100;
+        }
+
+        if (file.size > 500_000) {
+          score -= 150;
+        }
+      }
+
+      /*
+       * ------------------------------------------------
+       * 9. Repository depth
+       * ------------------------------------------------
+       */
+      const depth =
+        path.split("/").length - 1;
+
+      if (depth === 0) {
+        score += 30;
+      } else if (depth === 1) {
+        score += 15;
+      }
+
+      return {
+        ...file,
+        score,
+        isSourceFile,
+        isMandatory,
+      };
+    }
+  );
+
+  const sortedFiles =
+    scoredFiles.sort(
+      (a, b) => {
+        if (
+          b.score !== a.score
+        ) {
+          return (
+            b.score -
+            a.score
+          );
+        }
+
+        return (
+          (a.size || 0) -
+          (b.size || 0)
+        );
+      }
+    );
+
+  /*
+   * ------------------------------------------------
+   * Reserve mandatory architecture files FIRST.
+   * ------------------------------------------------
+   */
+  const mandatoryFiles =
+    sortedFiles.filter(
+      (file) =>
+        file.isMandatory
+    );
+
+  /*
+   * Avoid duplicate files.
+   */
+  const mandatoryUnique =
+    Array.from(
+      new Map(
+        mandatoryFiles.map(
+          (file) => [
+            file.path,
+            file,
+          ]
+        )
+      ).values()
+    );
+
+  /*
+   * If the number of mandatory files is
+   * larger than maxFiles, take the highest
+   * scoring ones.
+   */
+  const selectedMandatory =
+    mandatoryUnique
+      .slice(0, maxFiles);
+
+  /*
+   * Remaining budget.
+   */
+  const remainingBudget =
+    Math.max(
+      0,
+      maxFiles -
+        selectedMandatory.length
+    );
+
+  /*
+   * Remove mandatory files from the
+   * normal source pool.
+   */
+  const remainingSourceFiles =
+    sortedFiles.filter(
+      (file) =>
+        file.isSourceFile &&
+        !selectedMandatory.some(
+          (selected) =>
+            selected.path ===
+            file.path
+        )
+    );
+
+  const supportFileBudget =
+    Math.min(
+      10,
+      Math.max(
+        3,
+        Math.floor(
+          remainingBudget * 0.1
+        )
+      )
+    );
+
+  const sourceBudget =
+    Math.max(
+      0,
+      remainingBudget -
+        supportFileBudget
+    );
+
+  /*
+   * Diverse source selection.
+   */
+  const selectedSourceFiles =
+    selectDiverseSourceFiles(
+      remainingSourceFiles,
+      sourceBudget
+    );
+
+  /*
+   * Support files.
+   */
+  const supportFiles =
+    sortedFiles
+      .filter(
+        (file) =>
+          !file.isSourceFile &&
+          !selectedMandatory.some(
+            (selected) =>
+              selected.path ===
+              file.path
+          )
+      )
+      .slice(
+        0,
+        supportFileBudget
       );
-    })
-    .slice(0, maxFiles)
-    .map(({ score, ...file }) => file);
+
+  /*
+   * Final result.
+   */
+  const selected = [
+    ...selectedMandatory,
+    ...selectedSourceFiles,
+    ...supportFiles,
+  ]
+    .sort(
+      (a, b) =>
+        b.score - a.score
+    )
+    .slice(0, maxFiles);
+
+  /*
+   * Log important files so you can verify
+   * that architectural files were actually
+   * selected.
+   */
+  console.log(
+    "Mandatory architecture files selected:"
+  );
+
+  for (
+    const file of selectedMandatory
+  ) {
+    console.log(
+      `  ✓ ${file.path}`
+    );
+  }
+
+  return selected.map(
+    ({
+      score,
+      isSourceFile,
+      isMandatory,
+      ...file
+    }) => file
+  );
 };

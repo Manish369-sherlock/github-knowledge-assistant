@@ -29,231 +29,100 @@ import {
 
 import {
   getCachedRepository,
+  REPOSITORY_INDEX_VERSION,
   saveRepositoryCache,
 } from "../services/repository-cache.service.js";
 
-export const analyzeRepository =
-  async (
-    req: Request,
-    res: Response
-  ) => {
-    try {
-      const { repositoryUrl } =
-        req.body;
+export const analyzeRepository = async (
+  req: Request,
+  res: Response
+) => {
+  try {
+    const { repositoryUrl } = req.body;
 
-      if (!repositoryUrl) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "repositoryUrl is required",
-        });
-      }
+    if (!repositoryUrl) {
+      return res.status(400).json({
+        success: false,
+        message: "repositoryUrl is required",
+      });
+    }
 
-      const url =
-        new URL(repositoryUrl);
+    const url = new URL(repositoryUrl);
 
-      if (
-        url.hostname !==
-        "github.com"
-      ) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Only GitHub repository URLs are supported",
-        });
-      }
+    if (url.hostname !== "github.com") {
+      return res.status(400).json({
+        success: false,
+        message:
+          "Only GitHub repository URLs are supported",
+      });
+    }
 
-      const [owner, repo] =
-        url.pathname
-          .split("/")
-          .filter(Boolean);
+    const [owner, repo] = url.pathname
+      .split("/")
+      .filter(Boolean);
 
-      if (!owner || !repo) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Invalid GitHub repository URL",
-        });
-      }
+    if (!owner || !repo) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "Invalid GitHub repository URL",
+      });
+    }
 
-      // 1. Get repository information
-      const repository =
-        await getRepository(
-          owner,
-          repo
-        );
+    // --------------------------------------------------
+    // 1. Get repository information
+    // --------------------------------------------------
 
-      // 2. Create consistent repository ID
-      const repositoryId =
-        `${owner}/${repo}`;
-
-      // 3. Get current GitHub commit SHA
-      const currentCommitSha =
-        await getRepositoryCommitSha(
-          owner,
-          repo,
-          repository.default_branch
-        );
-
-      // 4. Check existing cache
-      const cachedRepository =
-        await getCachedRepository(
-          repositoryId
-        );
-
-      // 5. Use cache only if commit is unchanged
-      if (
-        cachedRepository &&
-        cachedRepository.commitSha ===
-          currentCommitSha
-      ) {
-        console.log(
-          `Using cached repository: ${repositoryId}`
-        );
-
-        return res.json({
-          success: true,
-          cached: true,
-
-          repository: {
-            name:
-              repository.name,
-            fullName:
-              repository.full_name,
-            repositoryId,
-            description:
-              repository.description,
-            language:
-              repository.language,
-            stars:
-              repository.stargazers_count,
-            forks:
-              repository.forks_count,
-            url:
-              repository.html_url,
-          },
-
-          defaultBranch:
-            cachedRepository.defaultBranch,
-
-          commitSha:
-            cachedRepository.commitSha,
-
-          fileCount:
-            cachedRepository.fileCount,
-
-          chunkCount:
-            cachedRepository.chunkCount,
-
-          embeddedChunkCount:
-            cachedRepository.vectorCount,
-
-          embeddingDimensions:
-            3072,
-
-          vectorCount:
-            cachedRepository.vectorCount,
-
-          indexedAt:
-            cachedRepository.indexedAt,
-        });
-      }
-
-      // Cache is missing OR repository changed.
-      if (cachedRepository) {
-        console.log(
-          `Repository changed. Re-indexing: ${repositoryId}`
-        );
-
-        console.log(
-          `Old SHA: ${cachedRepository.commitSha}`
-        );
-
-        console.log(
-          `New SHA: ${currentCommitSha}`
-        );
-      } else {
-        console.log(
-          `No cache found. Indexing: ${repositoryId}`
-        );
-      }
-
-      // 6. Get repository tree
-      const tree =
-        await getRepositoryTree(
-          owner,
-          repo,
-          repository.default_branch
-        );
-
-      // 7. Filter unnecessary files
-      const filteredTree =
-        filterRepositoryTree(
-          tree.tree
-        );
-
-      // 8. Select important files
-      const selectedFiles =
-        selectRepositoryFiles(
-          filteredTree,
-          50
-        );
-
-      // 9. Download files
-      const documents =
-        await ingestRepositoryFiles(
-          owner,
-          repo,
-          selectedFiles
-        );
-
-      // 10. Split documents
-      const chunks =
-        chunkDocuments(
-          documents,
-          repositoryId
-        );
-
-      // 11. Generate embeddings
-      const embeddedChunks =
-        await embedChunks(
-          chunks
-        );
-
-      // 12. Store vectors
-      await addVectors(
-        repositoryId,
-        embeddedChunks
+    const repository =
+      await getRepository(
+        owner,
+        repo
       );
 
-      // 13. Save updated cache
-      const indexedAt =
-        new Date().toISOString();
+    const repositoryId =
+      `${owner}/${repo}`;
 
-      await saveRepositoryCache({
-        repositoryId,
+    // --------------------------------------------------
+    // 2. Get current commit SHA
+    // --------------------------------------------------
+
+    const currentCommitSha =
+      await getRepositoryCommitSha(
         owner,
         repo,
-        defaultBranch:
-          repository.default_branch,
-        commitSha:
-          currentCommitSha,
-        indexedAt,
-        fileCount:
-          documents.length,
-        chunkCount:
-          chunks.length,
-        vectorCount:
-          embeddedChunks.length,
-      });
+        repository.default_branch
+      );
+
+    // --------------------------------------------------
+    // 3. Check cache
+    // --------------------------------------------------
+
+    const cachedRepository =
+      await getCachedRepository(
+        repositoryId
+      );
+
+    // --------------------------------------------------
+    // 4. Repository is already indexed
+    // --------------------------------------------------
+
+    if (
+      cachedRepository &&
+      cachedRepository.commitSha ===
+        currentCommitSha &&
+      cachedRepository.indexVersion ===
+        REPOSITORY_INDEX_VERSION
+    ) {
+      console.log(
+        `Using cached repository: ${repositoryId}`
+      );
 
       return res.json({
         success: true,
-        cached: false,
+        cached: true,
 
         repository: {
-          name:
-            repository.name,
+          name: repository.name,
           fullName:
             repository.full_name,
           repositoryId,
@@ -270,74 +139,295 @@ export const analyzeRepository =
         },
 
         defaultBranch:
-          repository.default_branch,
+          cachedRepository.defaultBranch,
 
         commitSha:
-          currentCommitSha,
+          cachedRepository.commitSha,
 
         fileCount:
-          documents.length,
+          cachedRepository.fileCount,
 
         chunkCount:
-          chunks.length,
+          cachedRepository.chunkCount,
 
         embeddedChunkCount:
-          embeddedChunks.length,
+          cachedRepository.vectorCount,
 
-        embeddingDimensions:
-          embeddedChunks.length > 0
-            ? embeddedChunks[0]
-                .embedding.length
-            : 0,
+        /*
+         * all-MiniLM-L6-v2 produces
+         * 384-dimensional embeddings.
+         */
+        embeddingDimensions: 384,
 
         vectorCount:
-          embeddedChunks.length,
+          cachedRepository.vectorCount,
 
-        indexedAt,
-
-        files:
-          documents.map(
-            (document) => ({
-              path:
-                document.path,
-              size:
-                document.size,
-            })
-          ),
-
-        chunks:
-          chunks
-            .slice(0, 10)
-            .map((chunk) => ({
-              id:
-                chunk.id,
-              repositoryId:
-                chunk.repositoryId,
-              path:
-                chunk.path,
-              chunkIndex:
-                chunk.chunkIndex,
-              contentPreview:
-                chunk.content.slice(
-                  0,
-                  300
-                ),
-            })),
+        indexedAt:
+          cachedRepository.indexedAt,
       });
+    }
+
+    // --------------------------------------------------
+    // 5. Repository changed
+    // --------------------------------------------------
+
+    if (cachedRepository) {
+      console.log(
+        `Repository changed. Re-indexing: ${repositoryId}`
+      );
+
+      console.log(
+        `Old SHA: ${cachedRepository.commitSha}`
+      );
+
+      console.log(
+        `New SHA: ${currentCommitSha}`
+      );
+    } else {
+      console.log(
+        `No cache found. Indexing: ${repositoryId}`
+      );
+    }
+
+    // --------------------------------------------------
+    // 6. Get repository tree
+    // --------------------------------------------------
+
+    const tree =
+      await getRepositoryTree(
+        owner,
+        repo,
+        repository.default_branch
+      );
+
+    // --------------------------------------------------
+    // 7. Filter unnecessary files
+    // --------------------------------------------------
+
+    const filteredTree =
+      filterRepositoryTree(
+        tree.tree
+      );
+
+    console.log(
+      `Filtered files available: ${filteredTree.length}`
+    );
+
+    // --------------------------------------------------
+    // 8. Select important files
+    // --------------------------------------------------
+
+    /*
+     * Local embeddings are being used, so this limit
+     * is no longer required for Gemini quota protection.
+     *
+     * Keep the file limit as a resource-safety measure.
+     */
+    const MAX_INDEXED_FILES = 80;
+
+    const selectedFiles =
+      selectRepositoryFiles(
+        filteredTree,
+        MAX_INDEXED_FILES
+      );
+
+    console.log(
+      `Selected ${selectedFiles.length} files for indexing`
+    );
+
+    // --------------------------------------------------
+    // 9. Download files
+    // --------------------------------------------------
+
+    const documents =
+      await ingestRepositoryFiles(
+        owner,
+        repo,
+        selectedFiles
+      );
+
+    console.log(
+      `Downloaded ${documents.length} documents`
+    );
+
+    // --------------------------------------------------
+    // 10. Create chunks
+    // --------------------------------------------------
+
+    const chunks =
+      chunkDocuments(
+        documents,
+        repositoryId
+      );
+
+    console.log(
+      `Created ${chunks.length} chunks`
+    );
+
+    // --------------------------------------------------
+    // 11. Generate LOCAL embeddings
+    // --------------------------------------------------
+
+    let embeddedChunks;
+
+    try {
+      embeddedChunks =
+        await embedChunks(chunks);
     } catch (error) {
       console.error(
-        "Repository analysis error:",
+        "Local embedding process stopped:",
         error
       );
 
-      return res.status(500).json({
-        success: false,
-        message:
-          "Failed to analyze repository",
-        error:
-          error instanceof Error
-            ? error.message
-            : String(error),
-      });
+      /*
+       * Do NOT update repository cache
+       * if embedding fails.
+       */
+      throw error;
     }
-  };
+
+    // --------------------------------------------------
+    // 12. Store vectors
+    // --------------------------------------------------
+
+    await addVectors(
+      repositoryId,
+      embeddedChunks
+    );
+
+    // --------------------------------------------------
+    // 13. Save cache ONLY after successful indexing
+    // --------------------------------------------------
+
+    const indexedAt =
+      new Date().toISOString();
+
+    await saveRepositoryCache({
+      repositoryId,
+      owner,
+      repo,
+      defaultBranch:
+        repository.default_branch,
+      commitSha:
+        currentCommitSha,
+      indexedAt,
+      fileCount:
+        documents.length,
+      chunkCount:
+        chunks.length,
+      vectorCount:
+        embeddedChunks.length,
+      indexVersion:
+        REPOSITORY_INDEX_VERSION,
+    });
+
+    console.log(
+      `Repository indexing completed: ${repositoryId}`
+    );
+
+    // --------------------------------------------------
+    // 14. Response
+    // --------------------------------------------------
+
+    return res.json({
+      success: true,
+      cached: false,
+
+      repository: {
+        name: repository.name,
+        fullName:
+          repository.full_name,
+        repositoryId,
+        description:
+          repository.description,
+        language:
+          repository.language,
+        stars:
+          repository.stargazers_count,
+        forks:
+          repository.forks_count,
+        url:
+          repository.html_url,
+      },
+
+      defaultBranch:
+        repository.default_branch,
+
+      commitSha:
+        currentCommitSha,
+
+      fileCount:
+        documents.length,
+
+      chunkCount:
+        chunks.length,
+
+      embeddedChunkCount:
+        embeddedChunks.length,
+
+      /*
+       * Determine the actual dimension
+       * instead of hardcoding it.
+       */
+      embeddingDimensions:
+        embeddedChunks.length > 0
+          ? embeddedChunks[0]
+              .embedding.length
+          : 0,
+
+      vectorCount:
+        embeddedChunks.length,
+
+      indexedAt,
+
+      files: documents.map(
+        (document) => ({
+          path:
+            document.path,
+          size:
+            document.size,
+        })
+      ),
+
+      chunks:
+        chunks
+          .slice(0, 10)
+          .map((chunk) => ({
+            id:
+              chunk.id,
+            repositoryId:
+              chunk.repositoryId,
+            path:
+              chunk.path,
+            chunkIndex:
+              chunk.chunkIndex,
+            contentPreview:
+              chunk.content.slice(
+                0,
+                300
+              ),
+          })),
+    });
+  } catch (error) {
+    console.error(
+      "Repository analysis error:",
+      error
+    );
+
+    const message =
+      error instanceof Error
+        ? error.message
+        : String(error);
+
+    // --------------------------------------------------
+    // General error
+    // --------------------------------------------------
+
+    return res.status(500).json({
+      success: false,
+      message:
+        "Failed to analyze repository",
+      error: message,
+    });
+  }
+};

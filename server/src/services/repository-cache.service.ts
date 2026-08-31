@@ -24,7 +24,11 @@ export interface RepositoryCache {
   fileCount: number;
   chunkCount: number;
   vectorCount: number;
+  indexVersion?: number;
 }
+
+/* Bump this whenever a change requires repositories to be re-indexed. */
+export const REPOSITORY_INDEX_VERSION = 6;
 
 const dataDirectory = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -70,8 +74,10 @@ export const initializeRepositoryCache =
               "number" &&
             typeof repository.chunkCount ===
               "number" &&
-            typeof repository.vectorCount ===
-              "number"
+              typeof repository.vectorCount ===
+              "number" &&
+            (typeof repository.indexVersion === "undefined" ||
+              typeof repository.indexVersion === "number")
         );
       }
     } catch (error) {

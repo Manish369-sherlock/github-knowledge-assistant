@@ -15,13 +15,25 @@ export interface Chunk {
   chunkIndex: number;
 }
 
-export interface EmbeddedChunk
-  extends Chunk {
+export interface EmbeddedChunk extends Chunk {
   embedding: number[];
 }
 
-const CHUNK_SIZE = 1200;
-const CHUNK_OVERLAP = 200;
+/*
+ * Larger chunks reduce the number of embedding operations
+ * while still keeping enough context for repository search.
+ */
+const CHUNK_SIZE = 3000;
+const CHUNK_OVERLAP = 300;
+
+/*
+ * Safety limit to prevent extremely large repositories
+ * from consuming excessive memory and disk space.
+ *
+ * This is NOT related to an API quota because embeddings
+ * are now generated locally.
+ */
+const MAX_CHUNKS_PER_REPOSITORY = 800;
 
 export const chunkDocuments = (
   documents: Document[],
@@ -30,8 +42,7 @@ export const chunkDocuments = (
   const chunks: Chunk[] = [];
 
   for (const document of documents) {
-    const content =
-      document.content.trim();
+    const content = document.content.trim();
 
     if (!content) {
       continue;
@@ -41,6 +52,17 @@ export const chunkDocuments = (
     let chunkIndex = 0;
 
     while (start < content.length) {
+      if (
+        chunks.length >=
+        MAX_CHUNKS_PER_REPOSITORY
+      ) {
+        console.warn(
+          `Chunk limit reached: ${MAX_CHUNKS_PER_REPOSITORY}`
+        );
+
+        return chunks;
+      }
+
       const end = Math.min(
         start + CHUNK_SIZE,
         content.length
@@ -64,8 +86,10 @@ export const chunkDocuments = (
         break;
       }
 
-      start =
-        end - CHUNK_OVERLAP;
+      start = Math.max(
+        end - CHUNK_OVERLAP,
+        start + 1
+      );
 
       chunkIndex++;
     }
@@ -79,7 +103,22 @@ export const embedChunks = async (
 ): Promise<EmbeddedChunk[]> => {
   const embeddedChunks: EmbeddedChunk[] = [];
 
-  for (const chunk of chunks) {
+  console.log(
+    `Starting local embedding for ${chunks.length} chunks...`
+  );
+
+  if (chunks.length === 0) {
+    console.log("No chunks to embed.");
+    return embeddedChunks;
+  }
+
+  for (
+    let index = 0;
+    index < chunks.length;
+    index++
+  ) {
+    const chunk = chunks[index];
+
     try {
       const embedding =
         await generateEmbedding(
@@ -92,15 +131,25 @@ export const embedChunks = async (
       });
 
       console.log(
-        `Embedded ${chunk.path} chunk ${chunk.chunkIndex}`
+        `Embedded ${index + 1}/${chunks.length}: ` +
+          `${chunk.path} chunk ${chunk.chunkIndex}`
       );
     } catch (error) {
-      console.error(
-        `Failed to embed ${chunk.path} chunk ${chunk.chunkIndex}:`,
-        error
+      throw new Error(
+        `Failed to embed ${chunk.path} ` +
+          `chunk ${chunk.chunkIndex}: ${
+            error instanceof Error
+              ? error.message
+              : String(error)
+          }`
       );
     }
   }
+
+  console.log(
+    `Local embedding completed: ` +
+      `${embeddedChunks.length}/${chunks.length} chunks`
+  );
 
   return embeddedChunks;
 };
