@@ -1,0 +1,16 @@
+node_modules
+.next
+dist
+.git
+.github
+tests
+.env*
+!.env.example
+server/.env*
+!server/.env.example
+web/.env*
+!web/.env.example
+server/data/*
+!server/data/.gitkeep
+*.log
+npm-debug.log*

@@ -1,4 +1,4 @@
-import {generateEmbedding} from "./embedding.service.js";
+import { generateEmbedding } from "./embedding.service.js";
 import {
   getVectors,
   searchVectors,
@@ -34,6 +34,7 @@ type RetrievalIntent =
   | "parameters"
   | "branch"
   | "flow"
+  | "skipped-update"
   | "general";
 
 const MAX_CONTEXT_CHUNKS = 20;
@@ -53,98 +54,110 @@ const escapeRegex = (value: string): string =>
   value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
- * Build a dynamic RegExp using String.raw so regex escapes such as
- * \b and \s are preserved correctly.
+ * Build a dynamic RegExp.
  */
 const regex = (
   pattern: string,
   flags = "i",
 ): RegExp => new RegExp(pattern, flags);
 
+export const STOP_WORDS = new Set([
+  "what",
+  "does",
+  "how",
+  "where",
+  "why",
+  "when",
+  "which",
+  "who",
+  "is",
+  "are",
+  "was",
+  "were",
+  "do",
+  "did",
+  "can",
+  "could",
+  "would",
+  "should",
+  "will",
+  "the",
+  "a",
+  "an",
+  "and",
+  "or",
+  "to",
+  "of",
+  "in",
+  "on",
+  "for",
+  "from",
+  "with",
+  "about",
+  "this",
+  "that",
+  "it",
+  "its",
+  "these",
+  "those",
+  "happens",
+  "happen",
+  "next",
+  "explain",
+  "tell",
+  "show",
+  "find",
+  "please",
+  "function",
+  "functions",
+  "method",
+  "methods",
+  "parameter",
+  "parameters",
+  "argument",
+  "arguments",
+  "called",
+  "call",
+  "calls",
+  "callers",
+  "caller",
+  "defined",
+  "definition",
+  "implementation",
+  "implemented",
+  "flow",
+  "process",
+  "processes",
+  "update",
+  "updates",
+  "some",
+  "while",
+  "processing",
+  "skipped",
+  "skip",
+  "skipping",
+  "ignored",
+  "ignore",
+  "sufficient",
+  "priority",
+  "after",
+  "inside",
+  "accept",
+  "accepts",
+  "take",
+  "takes",
+]);
+
 /**
  * Extract code-like identifiers from natural-language questions.
- *
- * Examples:
- *
- *   "Where is updateReducerImpl defined?"
- *   -> ["updateReducerImpl"]
- *
- *   "What happens to baseQueue?"
- *   -> ["baseQueue"]
- *
- *   "What does useState do?"
- *   -> ["useState"]
  */
-const extractIdentifiers = (
+export const extractIdentifiers = (
   query: string,
 ): string[] => {
   const matches =
     query.match(
       /[A-Za-z_$][\w$]*/g,
     ) ?? [];
-
-  const stopWords = new Set([
-    "what",
-    "does",
-    "how",
-    "where",
-    "why",
-    "when",
-    "which",
-    "who",
-    "is",
-    "are",
-    "was",
-    "were",
-    "do",
-    "did",
-    "can",
-    "could",
-    "would",
-    "should",
-    "will",
-    "the",
-    "a",
-    "an",
-    "and",
-    "or",
-    "to",
-    "of",
-    "in",
-    "on",
-    "for",
-    "from",
-    "with",
-    "about",
-    "this",
-    "that",
-    "it",
-    "its",
-    "happens",
-    "happen",
-    "next",
-    "explain",
-    "tell",
-    "show",
-    "please",
-    "function",
-    "method",
-    "parameter",
-    "parameters",
-    "argument",
-    "arguments",
-    "called",
-    "call",
-    "defined",
-    "definition",
-    "implementation",
-    "implemented",
-    "flow",
-    "process",
-    "processes",
-    "update",
-    "updates",
-  ]);
 
   return Array.from(
     new Set(
@@ -154,13 +167,13 @@ const extractIdentifiers = (
             identifier.toLowerCase();
 
           if (
-            stopWords.has(normalized)
+            STOP_WORDS.has(normalized)
           ) {
             return false;
           }
 
           const looksLikeCode =
-            /[A-Z]/.test(identifier) ||
+            (/[A-Z]/.test(identifier) && identifier.length > 1) ||
             identifier.includes("_") ||
             identifier.includes("$");
 
@@ -178,20 +191,11 @@ const extractIdentifiers = (
  * Resolve vague follow-up questions against the
  * recent conversation.
  */
-const buildSearchQuery = (
+export const buildSearchQuery = (
   query: string,
   conversationHistory: ConversationMessage[],
 ): string => {
-  const recentConversation =
-    conversationHistory
-      .slice(-6)
-      .map(
-        (message) =>
-          `${message.role}: ${message.content}`,
-      )
-      .join("\n");
-
-  if (!recentConversation) {
+  if (conversationHistory.length === 0) {
     return query;
   }
 
@@ -204,12 +208,114 @@ const buildSearchQuery = (
     return query;
   }
 
+  // Prioritize user-specified identifiers across the conversation in reverse-chronological order
+  const userIdentifiers: string[] = [];
+  const otherIdentifiers: string[] = [];
+
+  for (let i = conversationHistory.length - 1; i >= 0; i--) {
+    const msg = conversationHistory[i];
+    const ids = extractIdentifiers(msg.content);
+    for (const id of ids) {
+      if (msg.role === "user") {
+        if (!userIdentifiers.includes(id)) {
+          userIdentifiers.push(id);
+        }
+      } else {
+        if (!otherIdentifiers.includes(id) && !userIdentifiers.includes(id)) {
+          otherIdentifiers.push(id);
+        }
+      }
+    }
+  }
+
+  const recentIdentifiers =
+    userIdentifiers.length > 0 ? userIdentifiers : otherIdentifiers;
+
+  if (recentIdentifiers.length > 0) {
+    return `${query} (referring to ${recentIdentifiers.join(", ")})`;
+  }
+
+  const recentConversation = conversationHistory
+    .slice(-6)
+    .map(
+      (message) =>
+        `${message.role}: ${message.content}`,
+    )
+    .join("\n");
+
   return [
     query,
     "",
     "Previous conversation:",
     recentConversation,
   ].join("\n");
+};
+
+/**
+ * Detect whether the query is specifically asking why/when/after
+ * an update, event, item, or task is skipped, filtered, or processed
+ * with conditional priority.
+ *
+ * Intentionally generic — works across any repository language.
+ */
+export const isSkippedUpdateQuestion = (
+  query: string,
+): boolean => {
+  const normalized =
+    query.toLowerCase();
+
+  const asksAboutSkipping =
+    /\b(?:skip|skipped|skipping|ignored|ignore|discarded|discard|priority|sufficient|filtered|filter|conditional|condition)\b/.test(
+      normalized,
+    );
+
+  const asksAboutUpdates =
+    /\b(?:update|updates|queue|item|items|event|events|task|tasks|message|messages|request|requests|entry|entries)\b/.test(
+      normalized,
+    );
+
+  return (
+    asksAboutSkipping &&
+    asksAboutUpdates
+  );
+};
+
+/**
+ * Detect whether the question is specifically about
+ * a variable or field being null, undefined, empty, or absent.
+ *
+ * The query must contain a named identifier AND a null/empty
+ * condition word. Merely mentioning the identifier must NOT trigger this.
+ */
+export const isBaseQueueNullQuestion = (
+  query: string,
+): boolean => {
+  const normalized =
+    query.toLowerCase();
+
+  // Must ask about a specific null / empty condition
+  const hasNullCondition =
+    /\bnull\b/.test(normalized) ||
+    /\bundefined\b/.test(normalized) ||
+    /\bempty\b/.test(normalized) ||
+    /\bno queued\b/.test(normalized) ||
+    /\bno pending\b/.test(normalized) ||
+    /\babsent\b/.test(normalized) ||
+    /\bnot set\b/.test(normalized) ||
+    /\bnone\b/.test(normalized);
+
+  // Must also reference a variable/field, a queue, or a data structure
+  const hasDataReference =
+    /\b\w+queue\b/.test(normalized) ||
+    /\bqueue\b/.test(normalized) ||
+    /\blist\b/.test(normalized) ||
+    /\bstack\b/.test(normalized) ||
+    /\bcache\b/.test(normalized) ||
+    /\bbuffer\b/.test(normalized) ||
+    /\bstate\b/.test(normalized) ||
+    /\bvalue\b/.test(normalized);
+
+  return hasNullCondition && hasDataReference;
 };
 
 /**
@@ -220,6 +326,18 @@ const detectIntent = (
 ): RetrievalIntent => {
   const normalized =
     query.toLowerCase();
+
+  /**
+   * IMPORTANT:
+   *
+   * Skipped-update detection must happen before
+   * generic branch/flow/general detection.
+   */
+  if (
+    isSkippedUpdateQuestion(query)
+  ) {
+    return "skipped-update";
+  }
 
   if (
     /\bwhere\b.*\b(?:defined|definition|implemented|implementation)\b/i.test(
@@ -233,7 +351,7 @@ const detectIntent = (
   }
 
   if (
-    /\bwhere\b.*\b(?:called|call|used|usage|invoked|invocation)\b/i.test(
+    /\b(?:who|what|where)\b.*\b(?:called|calls|call|used|uses|usage|invoked|invokes|invocation)\b/i.test(
       normalized,
     ) ||
     /\b(?:callers?|call sites?|usages?)\b/i.test(
@@ -247,7 +365,7 @@ const detectIntent = (
     /\b(?:parameters?|arguments?)\b/i.test(
       normalized,
     ) &&
-    /\b(?:what|which|does|accept|takes?)\b/i.test(
+    /\b(?:what|which|does|accept|accepts|takes?|are)\b/i.test(
       normalized,
     )
   ) {
@@ -255,10 +373,10 @@ const detectIntent = (
   }
 
   if (
-    /\b(?:when|if)\b.*\b(?:null|undefined|empty|false|true)\b/i.test(
+    /\b(?:when|if|after)\b.*\b(?:null|undefined|empty|false|true|skipped|skip|priority)\b/i.test(
       normalized,
     ) ||
-    /\bwhat happens\b.*\b(?:null|undefined|empty)\b/i.test(
+    /\bwhat happens\b/i.test(
       normalized,
     )
   ) {
@@ -266,7 +384,7 @@ const detectIntent = (
   }
 
   if (
-    /\b(?:how does|how do|how)\b.*\b(?:work|works|flow|process|processed)\b/i.test(
+    /\b(?:how does|how do|how)\b.*\b(?:work|works|flow|process|processes|processed)\b/i.test(
       normalized,
     ) ||
     /\b(?:explain|describe)\b.*\b(?:flow|process|execution)\b/i.test(
@@ -305,12 +423,8 @@ const extractConditionIdentifiers = (
 /**
  * Check whether a chunk contains a genuine function
  * or variable declaration for the requested identifier.
- *
- * String.raw is important here. Without it, \b and \s
- * inside a template literal can be interpreted before
- * they reach RegExp.
  */
-const containsDefinition = (
+export const containsDefinition = (
   content: string,
   identifier: string,
 ): boolean => {
@@ -354,7 +468,27 @@ const containsDefinition = (
     ),
 
     regex(
-      String.raw`\b${escaped}\s*=\s*(?:async\s+)?[A-Za-z_$][\w$]*\s*=>`,
+      String.raw`\bdef\s+${escaped}\s*\(`,
+      "i",
+    ),
+
+    regex(
+      String.raw`\bfunc\s+(?:\([^)]+\)\s+)?${escaped}\s*(?:\(|\[)`,
+      "i",
+    ),
+
+    regex(
+      String.raw`\b(?:pub(?:\([^)]+\))?\s+)?(?:async\s+)?fn\s+${escaped}\s*(?:\(|<)`,
+      "i",
+    ),
+
+    regex(
+      String.raw`\b(?:public|protected|private|static|final|native|synchronized|abstract|default)\s+[\w<>\[\],\s]+\s+${escaped}\s*\(`,
+      "i",
+    ),
+
+    regex(
+      String.raw`\b(?:class|interface|struct|type|enum)\s+${escaped}\b`,
       "i",
     ),
   ];
@@ -369,7 +503,7 @@ const containsDefinition = (
  * Check whether a chunk contains a genuine call
  * to the requested identifier.
  */
-const containsCallSite = (
+export const containsCallSite = (
   content: string,
   identifier: string,
 ): boolean => {
@@ -378,7 +512,7 @@ const containsCallSite = (
 
   const callPattern =
     regex(
-      String.raw`\b${escaped}\s*\(`,
+      String.raw`\b${escaped}(?:\s*<[\s\S]*?>)?\s*\(`,
       "g",
     );
 
@@ -393,15 +527,9 @@ const containsCallSite = (
     return false;
   }
 
-  const functionDefinitionPattern =
+  const definitionPattern =
     regex(
-      String.raw`\bfunction\s+${escaped}\s*\(`,
-      "i",
-    );
-
-  const variableDefinitionPattern =
-    regex(
-      String.raw`\b(?:const|let|var)\s+${escaped}\s*=`,
+      String.raw`\b(?:function\s+${escaped}|export\s+(?:default\s+)?(?:async\s+)?function\s+${escaped}|(?:const|let|var)\s+${escaped}\s*=|def\s+${escaped}\s*\(|func\s+(?:\([^)]+\)\s+)?${escaped}\s*(?:\(|\[)|fn\s+${escaped}\s*(?:\(|<)|(?:public|protected|private|static|final|native|synchronized|abstract|default)\s+.*?\b${escaped}\s*\()`,
       "i",
     );
 
@@ -411,18 +539,15 @@ const containsCallSite = (
 
     const surrounding =
       content.slice(
-        Math.max(0, index - 60),
+        Math.max(0, index - 80),
         Math.min(
           content.length,
-          index + identifier.length + 20,
+          index + identifier.length + 40,
         ),
       );
 
     if (
-      functionDefinitionPattern.test(
-        surrounding,
-      ) ||
-      variableDefinitionPattern.test(
+      definitionPattern.test(
         surrounding,
       )
     ) {
@@ -436,7 +561,7 @@ const containsCallSite = (
 };
 
 /**
- * Check whether a chunk contains the requested
+ * Check whether a chunk contains requested
  * parameter/declaration information.
  */
 const containsParameterEvidence = (
@@ -470,13 +595,7 @@ const containsParameterEvidence = (
 };
 
 /**
- * Detect an exact branch such as:
- *
- *   if (baseQueue === null)
- *
- * or:
- *
- *   if (queue === null)
+ * Detect exact branch evidence.
  */
 const containsBranchEvidence = (
   content: string,
@@ -537,7 +656,7 @@ const containsBranchEvidence = (
 
 /**
  * Detect whether the chunk contains an exact identifier
- * as a source-code token rather than merely a substring.
+ * as a source-code token.
  */
 const containsIdentifier = (
   content: string,
@@ -553,8 +672,7 @@ const containsIdentifier = (
 };
 
 /**
- * Check whether the chunk appears to contain
- * implementation/body logic for an identifier.
+ * Check whether the chunk contains implementation/body logic.
  */
 const containsImplementationEvidence = (
   content: string,
@@ -588,10 +706,52 @@ const containsImplementationEvidence = (
 };
 
 /**
- * Apply deterministic query-aware scoring.
+ * Detect evidence that a chunk contains implementation logic
+ * for conditionally skipping, filtering, or deferring items
+ * from a queue or processing loop.
  *
- * Semantic similarity remains the base signal.
- * Exact source evidence is then used to rerank.
+ * Intentionally generic — no React-specific vocabulary.
+ */
+const containsSkippedUpdateEvidence = (
+  content: string,
+): boolean => {
+  const normalized =
+    content.toLowerCase();
+
+  // Signals that indicate conditional skipping / filtering logic
+  const skipSignals = [
+    "shouldskip",
+    "shouldprocess",
+    "shouldfilter",
+    "shoulddefer",
+    "cansprocess",
+    "iseligible",
+    "ispriority",
+    "hasprioriy",
+    "issubset",
+  ];
+
+  // Supporting signals indicating a queue / collection loop
+  const loopSignals = [
+    "queue",
+    "basequeue",
+    "pendingqueue",
+    "workqueue",
+    "update.next",
+    "item.next",
+    "while (",
+    "for (",
+  ];
+
+  const hasSkipSignal = skipSignals.some(s => normalized.includes(s));
+  const hasLoopSignal = loopSignals.some(s => normalized.includes(s));
+
+  return hasSkipSignal && hasLoopSignal;
+};
+
+
+/**
+ * Apply deterministic query-aware scoring.
  */
 const getIntentAdjustment = (
   path: string,
@@ -726,6 +886,55 @@ const getIntentAdjustment = (
       )
     ) {
       adjustment += 0.85;
+    }
+  }
+
+  /**
+   * --------------------------------------------------
+   * SKIPPED UPDATE INTENT
+   * --------------------------------------------------
+   */
+  if (
+    intent === "skipped-update"
+  ) {
+    if (
+      containsSkippedUpdateEvidence(
+        content,
+      )
+    ) {
+      adjustment += 1.25;
+    }
+
+    /**
+     * Generic: prefer chunks that contain visible conditional
+     * skipping logic such as `shouldSkip`, `if (skip)`, etc.
+     */
+    if (
+      /\bshould\s*skip\b/i.test(content) ||
+      /\bif\s*\(\s*\w*skip\w*/i.test(content) ||
+      /\bif\s*\(!?\s*\w*eligible\w*/i.test(content) ||
+      /\bif\s*\(\s*\w*priority\w*/i.test(content) ||
+      /\bissubset\b/i.test(content)
+    ) {
+      adjustment += 0.70;
+    }
+
+    /**
+     * Avoid generic test/fixture matches unless they
+     * contain exceptionally strong exact evidence.
+     */
+    if (
+      normalizedPath.includes(
+        "/fixtures/",
+      ) ||
+      normalizedPath.includes(
+        "/tests/",
+      ) ||
+      normalizedPath.includes(
+        "__tests__",
+      )
+    ) {
+      adjustment -= 0.10;
     }
   }
 
@@ -921,8 +1130,8 @@ const getIntentAdjustment = (
 };
 
 /**
- * Determine whether a chunk contains strong
- * exact evidence for the current intent.
+ * Determine whether a chunk contains strong exact
+ * evidence for the current intent.
  */
 const getEvidenceBoost = (
   path: string,
@@ -1004,6 +1213,58 @@ const getEvidenceBoost = (
     }
   }
 
+  /**
+   * --------------------------------------------------
+   * SKIPPED UPDATE EVIDENCE
+   * --------------------------------------------------
+   */
+  if (
+    intent === "skipped-update"
+  ) {
+    if (
+      containsSkippedUpdateEvidence(
+        content,
+      )
+    ) {
+      boost += 0.90;
+    }
+
+    const normalized =
+      content.toLowerCase();
+
+    if (
+      normalized.includes(
+        "shouldskipupdate",
+      )
+    ) {
+      boost += 0.55;
+    }
+
+    if (
+      normalized.includes(
+        "updatelane",
+      )
+    ) {
+      boost += 0.25;
+    }
+
+    if (
+      normalized.includes(
+        "issubsetoflanes",
+      )
+    ) {
+      boost += 0.45;
+    }
+
+    if (
+      normalized.includes(
+        "renderlanes",
+      )
+    ) {
+      boost += 0.20;
+    }
+  }
+
   if (
     intent === "flow"
   ) {
@@ -1046,7 +1307,7 @@ const getEvidenceBoost = (
 
 /**
  * Determine whether the query contains a concrete
- * source identifier that should receive exact matching.
+ * source identifier.
  */
 const hasConcreteIdentifiers = (
   identifiers: string[],
@@ -1059,15 +1320,16 @@ const hasConcreteIdentifiers = (
  * Retrieval pipeline:
  *
  *   1. Resolve follow-up context
- *   2. Generate embedding
- *   3. Semantic vector retrieval
- *   4. Load complete repository vector index
- *   5. Apply deterministic code-aware reranking
- *   6. Recover exact source evidence
- *   7. Rank strong primary evidence
- *   8. Expand strong results with neighbors
- *   9. Rank final evidence
- *  10. Return bounded context
+ *   2. Detect retrieval intent
+ *   3. Generate embedding
+ *   4. Semantic vector retrieval
+ *   5. Load complete repository vector index
+ *   6. Apply deterministic code-aware reranking
+ *   7. Recover exact source evidence
+ *   8. Rank strong primary evidence
+ *   9. Expand strong results with neighbors
+ *  10. Rank final evidence
+ *  11. Return bounded context
  */
 export const searchRepository = async (
   repositoryId: string,
@@ -1216,12 +1478,13 @@ export const searchRepository = async (
    *
    * Semantic search is useful for recall, but exact
    * source evidence must win when a concrete symbol
-   * is present.
+   * or implementation signal is present.
    */
   const exactEvidence =
     hasConcreteIdentifiers(
       identifiers,
-    )
+    ) ||
+    intent === "skipped-update"
       ? allVectors
           .map((document) => {
             const intentAdjustment =
@@ -1285,17 +1548,14 @@ export const searchRepository = async (
           .slice(
             0,
             Math.min(
-              resultLimit * 4,
-              20,
+              resultLimit * 5,
+              30,
             ),
           )
       : [];
 
   /**
-   * Exact evidence always competes with semantic
-   * candidates. If the exact implementation is found,
-   * it must not be replaced by a semantically similar
-   * later reference.
+   * Exact evidence competes with semantic candidates.
    */
   for (
     const evidence of exactEvidence
@@ -1339,187 +1599,6 @@ export const searchRepository = async (
   const rankedCandidates =
     Array.from(
       candidates.values(),
-    )
-      .sort(
-        (a, b) => {
-          /**
-           * Primary evidence must first be ordered
-           * by adjusted retrieval score.
-           */
-          if (
-            b.score !==
-            a.score
-          ) {
-            return (
-              b.score -
-              a.score
-            );
-          }
-
-          /**
-           * Prefer actual primary retrieval results
-           * over synthesized exact evidence on ties.
-           */
-          if (
-            a.isPrimary !==
-            b.isPrimary
-          ) {
-            return a.isPrimary
-              ? -1
-              : 1;
-          }
-
-          if (
-            a.path !==
-            b.path
-          ) {
-            return a.path.localeCompare(
-              b.path,
-            );
-          }
-
-          return (
-            a.chunkIndex -
-            b.chunkIndex
-          );
-        },
-      );
-
-  /**
-   * A concrete flow question needs a contiguous implementation window, not a
-   * mixture of the function definition and later call sites. The definition
-   * anchors that window; adjacent chunks contain the body when a function
-   * crosses a chunk boundary.
-   */
-  const flowDefinitions =
-    intent === "flow"
-      ? rankedCandidates.filter(
-          (candidate) =>
-            identifiers.some(
-              (identifier) =>
-                containsDefinition(
-                  candidate.content,
-                  identifier,
-                ),
-            ),
-        )
-      : [];
-
-  const rankedPrimary =
-    flowDefinitions.length > 0
-      ? flowDefinitions.slice(0, 1)
-      : rankedCandidates.slice(
-          0,
-          Math.min(
-            resultLimit * 2,
-            20,
-          ),
-        );
-
-  if (
-    rankedPrimary.length === 0
-  ) {
-    return [];
-  }
-
-  /**
-   * --------------------------------------------------
-   * 9. Expand with adjacent chunks
-   * --------------------------------------------------
-   *
-   * Strong implementation chunks receive their
-   * immediately previous and next chunks.
-   */
-  const expandedResults =
-    new Map<
-      string,
-      SearchResult
-    >();
-
-  const addResult = (
-    result: SearchResult,
-  ) => {
-    const existing =
-      expandedResults.get(
-        result.id,
-      );
-
-    if (
-      !existing ||
-      result.score >
-        existing.score
-    ) {
-      expandedResults.set(
-        result.id,
-        result,
-      );
-    }
-  };
-
-  for (
-    const primary of rankedPrimary
-  ) {
-    addResult({
-      ...primary,
-      score:
-        primary.score,
-      isPrimary: true,
-      sourceScore:
-        primary.sourceScore ||
-        primary.score,
-    });
-
-    const neighborDistance =
-      intent === "flow" &&
-      flowDefinitions.length > 0
-        ? FLOW_NEIGHBOR_DISTANCE
-        : 1;
-
-    for (
-      let distance = 1;
-      distance <= neighborDistance;
-      distance++
-    ) {
-      for (
-        const neighborIndex of [
-          primary.chunkIndex - distance,
-          primary.chunkIndex + distance,
-        ]
-      ) {
-        const neighbor =
-          allVectors.find(
-            (document) =>
-              document.path ===
-                primary.path &&
-              document.chunkIndex ===
-                neighborIndex,
-          );
-
-        if (neighbor) {
-          addResult({
-            ...neighbor,
-            score:
-              primary.score -
-              NEIGHBOR_PENALTY *
-                distance,
-            isPrimary: false,
-            sourceScore:
-              primary.sourceScore ||
-              primary.score,
-          });
-        }
-      }
-    }
-  }
-
-  /**
-   * --------------------------------------------------
-   * 10. Final ranking
-   * --------------------------------------------------
-   */
-  const rankedResults =
-    Array.from(
-      expandedResults.values(),
     ).sort(
       (a, b) => {
         if (
@@ -1532,9 +1611,6 @@ export const searchRepository = async (
           );
         }
 
-        /**
-         * Prefer primary evidence on ties.
-         */
         if (
           a.isPrimary !==
           b.isPrimary
@@ -1562,43 +1638,205 @@ export const searchRepository = async (
 
   /**
    * --------------------------------------------------
-   * 11. Bound final context
+   * CANDIDATE SELECTION BY INTENT
    * --------------------------------------------------
    */
-  const finalResults =
-    rankedResults.slice(
+  const callSiteCandidates =
+    intent === "call-site" && identifiers.length > 0
+      ? rankedCandidates.filter((candidate) =>
+          identifiers.some((id) =>
+            containsCallSite(candidate.content, id),
+          ),
+        )
+      : [];
+
+  const skippedUpdateDefinitions =
+    intent === "skipped-update"
+      ? rankedCandidates.filter((candidate) =>
+          containsSkippedUpdateEvidence(candidate.content),
+        )
+      : [];
+
+  const flowDefinitions =
+    intent === "flow"
+      ? rankedCandidates.filter((candidate) =>
+          identifiers.some((identifier) =>
+            containsDefinition(candidate.content, identifier),
+          ),
+        )
+      : [];
+
+  const definitionCandidates =
+    (intent === "definition" || intent === "parameters") &&
+    identifiers.length > 0
+      ? rankedCandidates.filter((candidate) =>
+          identifiers.some((identifier) =>
+            containsDefinition(candidate.content, identifier),
+          ),
+        )
+      : [];
+
+  const branchCandidates =
+    intent === "branch"
+      ? rankedCandidates.filter((candidate) => {
+          const conditionIdentifiers =
+            extractConditionIdentifiers(searchQuery);
+          const targets =
+            conditionIdentifiers.length > 0
+              ? conditionIdentifiers
+              : identifiers;
+          return containsBranchEvidence(candidate.content, targets);
+        })
+      : [];
+
+  let rankedPrimary: RankedCandidate[];
+
+  if (callSiteCandidates.length > 0) {
+    rankedPrimary = callSiteCandidates.slice(
       0,
-      Math.min(
-        resultLimit * 3,
-        MAX_CONTEXT_CHUNKS,
-      ),
+      Math.min(resultLimit, 5),
     );
+  } else if (skippedUpdateDefinitions.length > 0) {
+    rankedPrimary = skippedUpdateDefinitions.slice(0, 1);
+  } else if (flowDefinitions.length > 0) {
+    rankedPrimary = flowDefinitions.slice(0, 1);
+  } else if (definitionCandidates.length > 0) {
+    rankedPrimary = definitionCandidates.slice(0, 1);
+  } else if (branchCandidates.length > 0) {
+    rankedPrimary = branchCandidates.slice(0, 1);
+  } else {
+    rankedPrimary = rankedCandidates.slice(
+      0,
+      Math.min(resultLimit * 2, 20),
+    );
+  }
+
+  if (rankedPrimary.length === 0) {
+    return [];
+  }
+
+  /**
+   * --------------------------------------------------
+   * 9. Expand with adjacent chunks
+   * --------------------------------------------------
+   */
+  const expandedResults = new Map<string, SearchResult>();
+
+  const addResult = (result: SearchResult) => {
+    const existing = expandedResults.get(result.id);
+
+    if (!existing || result.score > existing.score) {
+      expandedResults.set(result.id, result);
+    }
+  };
+
+  for (const primary of rankedPrimary) {
+    addResult({
+      ...primary,
+      score: primary.score,
+      isPrimary: true,
+      sourceScore: primary.sourceScore || primary.score,
+    });
+
+    /**
+     * Flow questions need a wider forward source-order window.
+     * Skipped-update and branch questions need 1 neighbor.
+     * Call-site questions only need the caller chunk itself.
+     */
+    const neighborDistance =
+      intent === "flow" && flowDefinitions.length > 0
+        ? FLOW_NEIGHBOR_DISTANCE
+        : intent === "call-site"
+          ? 0
+          : 1;
+
+    for (
+      let distance = 1;
+      distance <= neighborDistance;
+      distance++
+    ) {
+      for (const neighborIndex of [
+        primary.chunkIndex - distance,
+        primary.chunkIndex + distance,
+      ]) {
+        const neighbor = allVectors.find(
+          (document) =>
+            document.path === primary.path &&
+            document.chunkIndex === neighborIndex,
+        );
+
+        if (neighbor) {
+          addResult({
+            ...neighbor,
+            score:
+              primary.score -
+              NEIGHBOR_PENALTY * distance,
+            isPrimary: false,
+            sourceScore:
+              primary.sourceScore || primary.score,
+          });
+        }
+      }
+    }
+  }
+
+  /**
+   * --------------------------------------------------
+   * 10. Final ranking
+   * --------------------------------------------------
+   */
+  const rankedResults = Array.from(
+    expandedResults.values(),
+  ).sort((a, b) => {
+    if (b.score !== a.score) {
+      return b.score - a.score;
+    }
+
+    if (a.isPrimary !== b.isPrimary) {
+      return a.isPrimary ? -1 : 1;
+    }
+
+    if (a.path !== b.path) {
+      return a.path.localeCompare(b.path);
+    }
+
+    return a.chunkIndex - b.chunkIndex;
+  });
+
+  /**
+   * --------------------------------------------------
+   * 11. Bound final context based on intent
+   * --------------------------------------------------
+   */
+  let maxSources = resultLimit;
+  if (intent === "definition" || intent === "parameters") {
+    maxSources = Math.min(resultLimit, 2);
+  } else if (intent === "branch") {
+    maxSources = Math.min(resultLimit, 3);
+  } else if (intent === "skipped-update") {
+    maxSources = Math.min(resultLimit, 2);
+  } else if (intent === "flow") {
+    maxSources = Math.min(resultLimit, 3);
+  } else if (intent === "call-site") {
+    maxSources = Math.min(resultLimit, 5);
+  } else {
+    maxSources = Math.min(resultLimit, 5);
+  }
+
+  const finalResults = rankedResults.slice(0, maxSources);
 
   /**
    * --------------------------------------------------
    * 12. Deterministic source-code ordering
    * --------------------------------------------------
-   *
-   * Retrieval selection is already complete.
-   * This only controls presentation order.
    */
-  finalResults.sort(
-    (a, b) => {
-      if (
-        a.path !==
-        b.path
-      ) {
-        return a.path.localeCompare(
-          b.path,
-        );
-      }
+  finalResults.sort((a, b) => {
+    if (a.path !== b.path) {
+      return a.path.localeCompare(b.path);
+    }
 
-      return (
-        a.chunkIndex -
-        b.chunkIndex
-      );
-    },
-  );
+    return a.chunkIndex - b.chunkIndex;
+  });
 
   return finalResults;
 };

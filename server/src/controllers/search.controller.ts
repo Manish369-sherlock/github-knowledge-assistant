@@ -164,12 +164,14 @@ export const searchRepositoryController =
 
       return res.status(500).json({
         success: false,
-        message:
-          "Failed to search repository",
-        error:
-          error instanceof Error
-            ? error.message
-            : String(error),
+        message: "Failed to search repository",
+        error: {
+          code: "SEARCH_ERROR",
+          message:
+            error instanceof Error
+              ? error.message
+              : "Failed to search repository",
+        },
       });
     }
   };

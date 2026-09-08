@@ -1,0 +1,11 @@
+node_modules
+dist
+.env*
+!.env.example
+data/*
+!data/.gitkeep
+.git
+.gitignore
+tests
+npm-debug.log*
+*.log

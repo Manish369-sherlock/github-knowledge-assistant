@@ -11,15 +11,15 @@ import {
 
 import {
   filterRepositoryTree,
-  selectRepositoryFiles,
+  selectRepositoryFilesWithStats,
 } from "../services/repository.service.js";
 
 import {
-  ingestRepositoryFiles,
+  ingestRepositoryDocuments,
 } from "../services/ingestion.service.js";
 
 import {
-  chunkDocuments,
+  chunkDocumentsWithStats,
   embedChunks,
 } from "../services/chunking.service.js";
 
@@ -28,6 +28,8 @@ import {
 } from "../services/vector.service.js";
 
 import {
+  deleteRepositoryCache,
+  getAllCachedRepositories,
   getCachedRepository,
   REPOSITORY_INDEX_VERSION,
   saveRepositoryCache,
@@ -153,10 +155,6 @@ export const analyzeRepository = async (
         embeddedChunkCount:
           cachedRepository.vectorCount,
 
-        /*
-         * all-MiniLM-L6-v2 produces
-         * 384-dimensional embeddings.
-         */
         embeddingDimensions: 384,
 
         vectorCount:
@@ -164,6 +162,12 @@ export const analyzeRepository = async (
 
         indexedAt:
           cachedRepository.indexedAt,
+
+        coverage: {
+          totalCandidateFiles: cachedRepository.totalCandidateFiles ?? cachedRepository.fileCount,
+          indexedFiles: cachedRepository.fileCount,
+          isTruncated: cachedRepository.isTruncated ?? false,
+        },
       });
     }
 
@@ -175,11 +179,9 @@ export const analyzeRepository = async (
       console.log(
         `Repository changed. Re-indexing: ${repositoryId}`
       );
-
       console.log(
         `Old SHA: ${cachedRepository.commitSha}`
       );
-
       console.log(
         `New SHA: ${currentCommitSha}`
       );
@@ -214,75 +216,69 @@ export const analyzeRepository = async (
     );
 
     // --------------------------------------------------
-    // 8. Select important files
+    // 8. Select important files with stats
     // --------------------------------------------------
 
-    /*
-     * Local embeddings are being used, so this limit
-     * is no longer required for Gemini quota protection.
-     *
-     * Keep the file limit as a resource-safety measure.
-     */
-    const MAX_INDEXED_FILES = 80;
+    const MAX_INDEXED_FILES = 120;
 
-    const selectedFiles =
-      selectRepositoryFiles(
+    const selection =
+      selectRepositoryFilesWithStats(
         filteredTree,
         MAX_INDEXED_FILES
       );
 
+    const selectedFiles = selection.selectedFiles;
+
     console.log(
-      `Selected ${selectedFiles.length} files for indexing`
+      `Selected ${selectedFiles.length}/${selection.totalCandidateFiles} files for indexing`
     );
 
     // --------------------------------------------------
-    // 9. Download files
+    // 9. Ingest files (Tarball primary with REST fallback)
     // --------------------------------------------------
 
-    const documents =
-      await ingestRepositoryFiles(
+    const { documents, method: ingestionMethod } =
+      await ingestRepositoryDocuments(
         owner,
         repo,
+        repository.default_branch,
         selectedFiles
       );
 
     console.log(
-      `Downloaded ${documents.length} documents`
+      `Ingested ${documents.length} documents via ${ingestionMethod}`
     );
 
     // --------------------------------------------------
-    // 10. Create chunks
+    // 10. Create line-aware chunks
     // --------------------------------------------------
 
-    const chunks =
-      chunkDocuments(
+    const chunking =
+      chunkDocumentsWithStats(
         documents,
         repositoryId
       );
 
+    const chunks = chunking.chunks;
+
     console.log(
-      `Created ${chunks.length} chunks`
+      `Created ${chunks.length} line-aware chunks (truncated: ${chunking.isTruncated})`
     );
 
     // --------------------------------------------------
-    // 11. Generate LOCAL embeddings
+    // 11. Generate batched local embeddings
     // --------------------------------------------------
 
     let embeddedChunks;
 
     try {
       embeddedChunks =
-        await embedChunks(chunks);
+        await embedChunks(chunks, 16);
     } catch (error) {
       console.error(
         "Local embedding process stopped:",
         error
       );
-
-      /*
-       * Do NOT update repository cache
-       * if embedding fails.
-       */
       throw error;
     }
 
@@ -302,6 +298,8 @@ export const analyzeRepository = async (
     const indexedAt =
       new Date().toISOString();
 
+    const isTruncated = selection.isTruncated || chunking.isTruncated;
+
     await saveRepositoryCache({
       repositoryId,
       owner,
@@ -319,6 +317,11 @@ export const analyzeRepository = async (
         embeddedChunks.length,
       indexVersion:
         REPOSITORY_INDEX_VERSION,
+      totalCandidateFiles:
+        selection.totalCandidateFiles,
+      totalGeneratedChunks:
+        chunking.totalGeneratedChunks,
+      isTruncated,
     });
 
     console.log(
@@ -365,10 +368,6 @@ export const analyzeRepository = async (
       embeddedChunkCount:
         embeddedChunks.length,
 
-      /*
-       * Determine the actual dimension
-       * instead of hardcoding it.
-       */
       embeddingDimensions:
         embeddedChunks.length > 0
           ? embeddedChunks[0]
@@ -379,6 +378,16 @@ export const analyzeRepository = async (
         embeddedChunks.length,
 
       indexedAt,
+
+      coverage: {
+        totalCandidateFiles: selection.totalCandidateFiles,
+        indexedFiles: documents.length,
+        skippedFiles: selection.skippedCount,
+        totalGeneratedChunks: chunking.totalGeneratedChunks,
+        indexedChunks: chunks.length,
+        isTruncated,
+        ingestionMethod,
+      },
 
       files: documents.map(
         (document) => ({
@@ -414,20 +423,113 @@ export const analyzeRepository = async (
       error
     );
 
-    const message =
+    const rawMessage =
       error instanceof Error
         ? error.message
         : String(error);
 
-    // --------------------------------------------------
-    // General error
-    // --------------------------------------------------
+    let statusCode = 500;
+    let errorCode = "INTERNAL_ANALYSIS_ERROR";
+    let clientMessage = "Failed to analyze repository";
 
-    return res.status(500).json({
+    if (rawMessage.includes("404")) {
+      statusCode = 404;
+      errorCode = "REPOSITORY_NOT_FOUND";
+      clientMessage = "GitHub repository not found or is private";
+    } else if (
+      rawMessage.includes("401") ||
+      rawMessage.includes("403") ||
+      rawMessage.includes("require a valid GITHUB_TOKEN")
+    ) {
+      statusCode = 403;
+      errorCode = "GITHUB_AUTH_FORBIDDEN";
+      clientMessage = "GitHub access requires a valid token or permission is denied";
+    } else if (
+      rawMessage.includes("429") ||
+      rawMessage.includes("rate limit")
+    ) {
+      statusCode = 429;
+      errorCode = "GITHUB_RATE_LIMITED";
+      clientMessage = "GitHub API rate limit exceeded. Please try again later.";
+    }
+
+    return res.status(statusCode).json({
       success: false,
-      message:
-        "Failed to analyze repository",
-      error: message,
+      message: clientMessage,
+      error: {
+        code: errorCode,
+        message: clientMessage,
+      },
     });
   }
 };
+
+export const listRepositories = async (
+  _req: Request,
+  res: Response
+) => {
+  try {
+    const repositories = await getAllCachedRepositories();
+    return res.json({
+      success: true,
+      repositories,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: "Failed to list repositories",
+      error: {
+        code: "LIST_REPOSITORIES_ERROR",
+        message: "Failed to list repositories",
+      },
+    });
+  }
+};
+
+export const deleteRepository = async (
+  req: Request,
+  res: Response
+) => {
+  try {
+    const { owner, repo } = req.params;
+    if (!owner || !repo) {
+      return res.status(400).json({
+        success: false,
+        message: "owner and repo parameters are required",
+        error: {
+          code: "BAD_REQUEST",
+          message: "owner and repo parameters are required",
+        },
+      });
+    }
+
+    const repositoryId = `${owner}/${repo}`;
+    const deleted = await deleteRepositoryCache(repositoryId);
+
+    if (!deleted) {
+      return res.status(404).json({
+        success: false,
+        message: `Repository ${repositoryId} not found in index`,
+        error: {
+          code: "REPOSITORY_NOT_FOUND",
+          message: `Repository ${repositoryId} not found in index`,
+        },
+      });
+    }
+
+    return res.json({
+      success: true,
+      repositoryId,
+      deleted,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: "Failed to delete repository",
+      error: {
+        code: "DELETE_REPOSITORY_ERROR",
+        message: "Failed to delete repository",
+      },
+    });
+  }
+};

@@ -1,0 +1,14 @@
+[
+  {
+    "repositoryId": "facebook/react",
+    "owner": "facebook",
+    "repo": "react",
+    "defaultBranch": "main",
+    "commitSha": "065bc84eb50914fa1bc60983eac0b0b717186d74",
+    "indexedAt": "2026-08-31T17:37:43.912Z",
+    "fileCount": 80,
+    "chunkCount": 303,
+    "vectorCount": 303,
+    "indexVersion": 6
+  }
+]

@@ -1,0 +1,27 @@
+{
+  "name": "github-knowledge-assistant",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Local-first GitHub repository semantic search and grounding assistant",
+  "scripts": {
+    "test": "node tests/run-all.mjs",
+    "build": "npm run build --prefix server && npm run build --prefix web",
+    "build:server": "npm run build --prefix server",
+    "build:web": "npm run build --prefix web",
+    "start": "npm run start --prefix server",
+    "dev:server": "npm run dev --prefix server",
+    "dev:web": "npm run dev --prefix web"
+  },
+  "keywords": [
+    "github",
+    "embeddings",
+    "vector-search",
+    "codebase-qa",
+    "typescript",
+    "nextjs"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

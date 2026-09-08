@@ -1,0 +1,12 @@
+{
+  "repositoryId": "test/go-web-engine",
+  "owner": "test",
+  "repo": "go-web-engine",
+  "defaultBranch": "main",
+  "commitSha": "migrated",
+  "indexedAt": "2026-09-01T08:28:33.273Z",
+  "fileCount": 1,
+  "chunkCount": 1,
+  "vectorCount": 1,
+  "indexVersion": 6
+}

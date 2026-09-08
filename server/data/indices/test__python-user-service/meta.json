@@ -1,0 +1,12 @@
+{
+  "repositoryId": "test/python-user-service",
+  "owner": "test",
+  "repo": "python-user-service",
+  "defaultBranch": "main",
+  "commitSha": "migrated",
+  "indexedAt": "2026-09-01T08:28:33.226Z",
+  "fileCount": 1,
+  "chunkCount": 1,
+  "vectorCount": 1,
+  "indexVersion": 6
+}

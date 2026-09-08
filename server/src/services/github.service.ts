@@ -1,11 +1,9 @@
+import { requireGithubToken } from "../config/env.js";
+
 const GITHUB_API_URL = "https://api.github.com";
 
 const getGithubHeaders = () => {
-  const token = process.env.GITHUB_TOKEN;
-
-  if (!token) {
-    throw new Error("GITHUB_TOKEN is not configured");
-  }
+  const token = requireGithubToken();
 
   return {
     Accept: "application/vnd.github+json",
@@ -110,6 +108,29 @@ export const getFileContent = async (
   }
 
   return response.json();
+};
+
+export const getRepositoryTarball = async (
+  owner: string,
+  repo: string,
+  ref: string
+): Promise<Buffer> => {
+  const response = await fetch(
+    `${GITHUB_API_URL}/repos/${owner}/${repo}/tarball/${encodeURIComponent(ref)}`,
+    {
+      headers: getGithubHeaders(),
+      redirect: "follow",
+    }
+  );
+
+  if (!response.ok) {
+    throw new Error(
+      `GitHub tarball API error: ${response.status} ${response.statusText}`
+    );
+  }
+
+  const arrayBuffer = await response.arrayBuffer();
+  return Buffer.from(arrayBuffer);
 };
 
 export const getGithubRateLimit = async () => {

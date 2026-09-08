@@ -1,0 +1,34 @@
+warning: in the working copy of '.gitignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'README.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'server/package.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'server/src/config/env.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'server/src/routes/health.routes.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'server/src/services/embedding.service.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'server/src/services/repository-cache.service.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'server/src/services/vector.service.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'web/app/layout.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'web/app/page.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'web/next.config.ts', LF will be replaced by CRLF the next time Git touches it
+ .gitignore                                      |   33 [32m+[m[31m-[m
+ README.md                                       |  421 [32m+++++[m[31m--[m
+ server/package.json                             |    3 [32m+[m[31m-[m
+ server/src/config/env.ts                        |   49 [32m+[m[31m-[m
+ server/src/controllers/repository.controller.ts |  968 [32m++++++++[m[31m-------[m
+ server/src/controllers/search.controller.ts     |   14 [32m+[m[31m-[m
+ server/src/routes/health.routes.ts              |   85 [32m+[m[31m-[m
+ server/src/routes/repository.routes.ts          |   24 [32m+[m[31m-[m
+ server/src/routes/search.routes.ts              |    4 [32m+[m
+ server/src/server.ts                            |   70 [32m+[m[31m-[m
+ server/src/services/answer.service.ts           | 1471 [32m++++++++++++++++[m[31m-------[m
+ server/src/services/chunking.service.ts         |  263 [32m++[m[31m--[m
+ server/src/services/embedding.service.ts        |   66 [32m+[m[31m-[m
+ server/src/services/github.service.ts           |   31 [32m+[m[31m-[m
+ server/src/services/ingestion.service.ts        |  213 [32m+++[m[31m-[m
+ server/src/services/repository-cache.service.ts |  185 [32m+[m[31m--[m
+ server/src/services/repository.service.ts       |  103 [32m+[m[31m-[m
+ server/src/services/search.service.ts           |  916 [32m++++++++[m[31m------[m
+ server/src/services/vector.service.ts           | 1232 [32m+++++[m[31m--------------[m
+ web/app/layout.tsx                              |   18 [32m+[m[31m-[m
+ web/app/page.tsx                                |  613 [32m++++++[m[31m----[m
+ web/next.config.ts                              |    2 [32m+[m[31m-[m
+ 22 files changed, 3892 insertions(+), 2892 deletions(-)

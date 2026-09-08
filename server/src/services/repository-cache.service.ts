@@ -1,154 +1,45 @@
 import {
-  mkdir,
-  readFile,
-  rename,
-  writeFile,
-} from "node:fs/promises";
+  deleteRepositoryPartition,
+  listRepositoryPartitions,
+  loadRepositoryPartition,
+  RepositoryMetadata,
+  saveRepositoryMetadataOnly,
+} from "./storage/partitioned-store.service.js";
 
-import {
-  dirname,
-  join,
-} from "node:path";
+import { initializeStore } from "./vector.service.js";
 
-import {
-  fileURLToPath,
-} from "node:url";
-
-export interface RepositoryCache {
-  repositoryId: string;
-  owner: string;
-  repo: string;
-  defaultBranch: string;
-  commitSha: string;
-  indexedAt: string;
-  fileCount: number;
-  chunkCount: number;
-  vectorCount: number;
-  indexVersion?: number;
-}
+export type RepositoryCache = RepositoryMetadata;
 
 /* Bump this whenever a change requires repositories to be re-indexed. */
 export const REPOSITORY_INDEX_VERSION = 6;
 
-const dataDirectory = join(
-  dirname(fileURLToPath(import.meta.url)),
-  "../../data"
-);
+export const initializeRepositoryCache = async (): Promise<void> => {
+  await initializeStore();
+};
 
-const cachePath = join(
-  dataDirectory,
-  "repositories.json"
-);
+export const getCachedRepository = async (
+  repositoryId: string
+): Promise<RepositoryCache | undefined> => {
+  await initializeStore();
+  const partition = await loadRepositoryPartition(repositoryId);
+  return partition?.metadata;
+};
 
-let repositories: RepositoryCache[] = [];
-let initialized = false;
+export const saveRepositoryCache = async (
+  repository: RepositoryCache
+): Promise<void> => {
+  await initializeStore();
+  await saveRepositoryMetadataOnly(repository);
+};
 
-export const initializeRepositoryCache =
-  async () => {
-    if (initialized) {
-      return;
-    }
+export const deleteRepositoryCache = async (
+  repositoryId: string
+): Promise<boolean> => {
+  await initializeStore();
+  return deleteRepositoryPartition(repositoryId);
+};
 
-    try {
-      const content = await readFile(
-        cachePath,
-        "utf-8"
-      );
-
-      const parsed = JSON.parse(content);
-
-      if (Array.isArray(parsed)) {
-        repositories = parsed.filter(
-          (repository) =>
-            typeof repository.repositoryId ===
-              "string" &&
-            typeof repository.owner === "string" &&
-            typeof repository.repo === "string" &&
-            typeof repository.defaultBranch ===
-              "string" &&
-            typeof repository.commitSha ===
-              "string" &&
-            typeof repository.indexedAt ===
-              "string" &&
-            typeof repository.fileCount ===
-              "number" &&
-            typeof repository.chunkCount ===
-              "number" &&
-              typeof repository.vectorCount ===
-              "number" &&
-            (typeof repository.indexVersion === "undefined" ||
-              typeof repository.indexVersion === "number")
-        );
-      }
-    } catch (error) {
-      const isMissingFile =
-        error instanceof Error &&
-        "code" in error &&
-        error.code === "ENOENT";
-
-      if (!isMissingFile) {
-        throw error;
-      }
-    }
-
-    initialized = true;
-  };
-
-const persistRepositoryCache =
-  async () => {
-    await mkdir(
-      dataDirectory,
-      {
-        recursive: true,
-      }
-    );
-
-    const temporaryPath =
-      `${cachePath}.tmp`;
-
-    await writeFile(
-      temporaryPath,
-      JSON.stringify(
-        repositories,
-        null,
-        2
-      ),
-      "utf-8"
-    );
-
-    await rename(
-      temporaryPath,
-      cachePath
-    );
-  };
-
-export const getCachedRepository =
-  async (
-    repositoryId: string
-  ) => {
-    await initializeRepositoryCache();
-
-    return repositories.find(
-      (repository) =>
-        repository.repositoryId ===
-        repositoryId
-    );
-  };
-
-export const saveRepositoryCache =
-  async (
-    repository: RepositoryCache
-  ) => {
-    await initializeRepositoryCache();
-
-    repositories = [
-      ...repositories.filter(
-        (item) =>
-          item.repositoryId !==
-          repository.repositoryId
-      ),
-      repository,
-    ];
-
-    await persistRepositoryCache();
-  };
+export const getAllCachedRepositories = async (): Promise<RepositoryCache[]> => {
+  await initializeStore();
+  return listRepositoryPartitions();
+};

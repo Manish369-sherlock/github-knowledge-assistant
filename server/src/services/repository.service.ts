@@ -25,6 +25,12 @@ const IGNORED_FILES = [
   "yarn.lock",
   "pnpm-lock.yaml",
   "bun.lockb",
+  ".env",
+  ".env.local",
+  ".env.production",
+  ".env.development",
+  ".ds_store",
+  "thumbs.db",
 ];
 
 const SUPPORTED_EXTENSIONS = [
@@ -122,16 +128,23 @@ const isPathInsideDirectory = (
  * architecture and implementation questions.
  */
 const MANDATORY_ARCHITECTURE_PATTERNS = [
-  "reactfiberhooks",
-  "reacthooks",
-  "reactfiberreconciler",
-  "reactfiberworkloop",
-  "reactfiber",
-  "reconciler",
-  "runtime",
-  "entry",
-  "main",
   "index",
+  "main",
+  "app",
+  "core",
+  "server",
+  "lib",
+  "mod",
+  "engine",
+  "client",
+  "router",
+  "routes",
+  "config",
+  "entry",
+  "runtime",
+  "reconciler",
+  "service",
+  "controller",
 ];
 
 /**
@@ -263,13 +276,25 @@ export const filterRepositoryTree = (
     }
 
     /*
-     * Ignore generated/minified files.
+     * Ignore generated/minified/binary files.
      */
     if (
       fileName.endsWith(".min.js") ||
       fileName.endsWith(".min.css") ||
       fileName.endsWith(".map") ||
-      fileName.endsWith(".bundle.js")
+      fileName.endsWith(".d.ts.map") ||
+      fileName.endsWith(".tsbuildinfo") ||
+      fileName.endsWith(".bundle.js") ||
+      fileName.endsWith(".pyc") ||
+      fileName.endsWith(".pyo") ||
+      fileName.endsWith(".class") ||
+      fileName.endsWith(".o") ||
+      fileName.endsWith(".obj") ||
+      fileName.endsWith(".wasm") ||
+      fileName.endsWith(".dll") ||
+      fileName.endsWith(".dylib") ||
+      fileName.endsWith(".so") ||
+      fileName.endsWith(".exe")
     ) {
       return false;
     }
@@ -353,37 +378,6 @@ export const selectRepositoryFiles = (
        */
       if (isMandatory) {
         score += 1000;
-      }
-
-      /*
-       * Exact high-value React implementation files.
-       */
-      if (
-        fileName ===
-        "reactfiberhooks.js"
-      ) {
-        score += 1000;
-      }
-
-      if (
-        fileName ===
-        "reacthooks.js"
-      ) {
-        score += 900;
-      }
-
-      if (
-        fileName ===
-        "reactfiberreconciler.js"
-      ) {
-        score += 900;
-      }
-
-      if (
-        fileName ===
-        "reactfiberworkloop.js"
-      ) {
-        score += 850;
       }
 
       /*
@@ -758,4 +752,29 @@ export const selectRepositoryFiles = (
       ...file
     }) => file
   );
+};
+
+export interface SelectionResult {
+  selectedFiles: any[];
+  totalCandidateFiles: number;
+  selectedCount: number;
+  skippedCount: number;
+  isTruncated: boolean;
+}
+
+/**
+ * Select files with coverage statistics.
+ */
+export const selectRepositoryFilesWithStats = (
+  files: any[],
+  maxFiles = 120
+): SelectionResult => {
+  const selected = selectRepositoryFiles(files, maxFiles);
+  return {
+    selectedFiles: selected,
+    totalCandidateFiles: files.length,
+    selectedCount: selected.length,
+    skippedCount: Math.max(0, files.length - selected.length),
+    isTruncated: files.length > selected.length,
+  };
 };
