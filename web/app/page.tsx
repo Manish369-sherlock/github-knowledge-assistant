@@ -617,7 +617,7 @@ export default function Home() {
                         </div>
 
                         <div className="text-sm text-slate-400">
-                          Similarity:{" "}
+                          Relevance:{" "}
                           <span className="font-semibold text-slate-200">
                             {source.score.toFixed(4)}
                           </span>

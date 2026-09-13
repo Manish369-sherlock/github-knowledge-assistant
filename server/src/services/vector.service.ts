@@ -28,6 +28,8 @@ export interface VectorDocument {
 export interface ScoredVectorDocument extends VectorDocument {
   score: number;
   rawScore?: number;
+  /** True cosine similarity bounded in [-1, 1] */
+  similarity?: number;
 }
 
 // Xenova/all-MiniLM-L6-v2 produces 384-dimensional vectors.
@@ -533,6 +535,7 @@ export const searchVectors = async (
       embedding: extractVectorFromFlat(vectors, i, dimensions),
       score: adjustedScore,
       rawScore,
+      similarity: rawScore,
     };
   }
 

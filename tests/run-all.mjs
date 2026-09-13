@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 const suites = [
+  { name: "Phase 5: RAG Accuracy & Code Intelligence", file: "suites/phase5-rag-accuracy.mjs" },
   { name: "Phase 4 Step 1: Security & Hardening", file: "suites/phase4-step1-security.mjs" },
   { name: "Phase 4 Step 2: Environment Configuration", file: "suites/phase4-step2-env.mjs" },
   { name: "Phase 4 Step 3: Frontend Readiness", file: "suites/phase4-step3-frontend.mjs" },

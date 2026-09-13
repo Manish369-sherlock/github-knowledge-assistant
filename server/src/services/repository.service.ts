@@ -14,6 +14,8 @@ const IGNORED_DIRECTORIES = [
   "generated/",
   "fixtures/",
   "examples/",
+  "devtools-shell/",
+  "react-devtools-shell/",
   "**tests**/",
   "tests/",
   "test/",
@@ -145,6 +147,8 @@ const MANDATORY_ARCHITECTURE_PATTERNS = [
   "reconciler",
   "service",
   "controller",
+  "hook",
+  "fiber",
 ];
 
 /**
@@ -159,8 +163,14 @@ const isMandatoryArchitectureFile = (
     normalizedPath.split("/").pop() || "";
 
   return MANDATORY_ARCHITECTURE_PATTERNS.some(
-    (pattern) =>
-      fileName.includes(pattern)
+    (pattern) => {
+      if (pattern === "index") {
+        // Only consider top/module-level index files mandatory
+        const depth = path.split("/").length - 1;
+        return fileName.includes("index") && depth <= 4;
+      }
+      return fileName.includes(pattern);
+    }
   );
 };
 
@@ -634,13 +644,17 @@ export const selectRepositoryFiles = (
     );
 
   /*
-   * If the number of mandatory files is
-   * larger than maxFiles, take the highest
-   * scoring ones.
+   * Cap mandatory architecture files to at most 40% of maxFiles budget
+   * to guarantee that diverse source code files across packages/src are selected.
    */
+  const maxMandatory = Math.min(
+    Math.floor(maxFiles * 0.40),
+    mandatoryUnique.length
+  );
+
   const selectedMandatory =
     mandatoryUnique
-      .slice(0, maxFiles);
+      .slice(0, maxMandatory);
 
   /*
    * Remaining budget.
@@ -714,13 +728,22 @@ export const selectRepositoryFiles = (
       );
 
   /*
-   * Final result.
+   * Final result with backfill if budget remains.
    */
-  const selected = [
+  const combined = [
     ...selectedMandatory,
     ...selectedSourceFiles,
     ...supportFiles,
-  ]
+  ];
+
+  if (combined.length < maxFiles && mandatoryUnique.length > selectedMandatory.length) {
+    const remainingMandatory = mandatoryUnique.filter(
+      (m) => !combined.some((c) => c.path === m.path)
+    );
+    combined.push(...remainingMandatory.slice(0, maxFiles - combined.length));
+  }
+
+  const selected = combined
     .sort(
       (a, b) =>
         b.score - a.score

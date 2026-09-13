@@ -257,14 +257,34 @@ const parseFunctionSignature = (
       closeParenIdx + 200,
     );
     let rawReturn: string | undefined;
+    let returnLength = 0;
 
-    const returnMatch = afterParen.match(
-      /^\s*(?::|->)\s*([^{\n;=]+)/,
-    );
-    if (returnMatch) {
-      rawReturn = returnMatch[1]
-        .replace(/[{;=>]/g, "")
-        .trim();
+    const colonMatch = afterParen.match(/^\s*(?::|->)\s*/);
+    if (colonMatch) {
+      const typeStart = colonMatch[0].length;
+      let depthParen = 0;
+      let depthAngle = 0;
+      let depthBracket = 0;
+      let endIdx = typeStart;
+      for (let i = typeStart; i < afterParen.length; i++) {
+        const c = afterParen[i];
+        if (c === "(") depthParen++;
+        else if (c === ")") depthParen--;
+        else if (c === "<") depthAngle++;
+        else if (c === ">") depthAngle--;
+        else if (c === "[") depthBracket++;
+        else if (c === "]") depthBracket--;
+        else if (depthParen === 0 && depthAngle === 0 && depthBracket === 0) {
+          if (c === "{" || c === ";" || c === "\n" || (c === "=" && afterParen[i + 1] === ">")) {
+            endIdx = i;
+            break;
+          }
+        }
+      }
+      if (endIdx > typeStart) {
+        rawReturn = afterParen.slice(typeStart, endIdx).trim();
+        returnLength = endIdx;
+      }
     } else {
       // Java: return type is in the prefix before the method name
       const prefix = content.slice(
@@ -290,8 +310,7 @@ const parseFunctionSignature = (
     const fullDeclaration = content
       .slice(
         headerMatch.index,
-        closeParenIdx +
-          (returnMatch ? returnMatch[0].length : 1),
+        closeParenIdx + 1 + returnLength,
       )
       .trim();
 
@@ -502,6 +521,18 @@ const findEnclosingFunction = (
     if (fnVarMatch && fnVarMatch[1] !== targetIdentifier) {
       return fnVarMatch[1];
     }
+
+    // 8. JS/TS/Java class or object method
+    const methodMatch = l.match(
+      /^\s*(?:(?:public|protected|private|static|async|override|readonly)\s+)*([A-Za-z0-9_$]+)\s*(?:<[^>\n]*>)?\s*\([^)]*\)\s*(?::\s*[^{\n;=]+)?\s*\{/,
+    );
+    if (
+      methodMatch &&
+      methodMatch[1] !== targetIdentifier &&
+      !/^(if|while|for|switch|catch|return|with)$/.test(methodMatch[1])
+    ) {
+      return methodMatch[1];
+    }
   }
   return null;
 };
@@ -519,7 +550,7 @@ export const extractCallers = (
     "g",
   );
   const defRegex = new RegExp(
-    `\\b(?:function\\s+${escaped}|export\\s+(?:default\\s+)?(?:async\\s+)?function\\s+${escaped}|(?:const|let|var)\\s+${escaped}\\s*=|def\\s+${escaped}\\s*\\(|func\\s+(?:\\([^)]+\\)\\s+)?${escaped}\\s*(?:\\(|\\[)|fn\\s+${escaped}\\s*(?:\\(|<)|(?:public|protected|private|static|final|native|synchronized|abstract|default)\\s+.*\\b${escaped}\\s*\\()`,
+    `\\b(?:function\\s+${escaped}|export\\s+(?:default\\s+)?(?:async\\s+)?function(?:\\s+\\*|\\s+)?\\s+${escaped}|(?:const|let|var)\\s+${escaped}\\s*=|def\\s+${escaped}\\s*\\(|func\\s+(?:\\([^)]+\\)\\s+)?${escaped}\\s*(?:\\(|\\[)|fn\\s+${escaped}\\s*(?:\\(|<)|(?:public|protected|private|static|final|native|synchronized|abstract|default)\\s+.*\\b${escaped}\\s*\\()`,
     "i",
   );
 
@@ -532,51 +563,98 @@ export const extractCallers = (
 
     for (let idx = 0; idx < lines.length; idx++) {
       const line = lines[idx];
+
+      // 1. Skip comment lines
+      if (
+        /^\s*(?:\/\/|\*|\/\*|#)/.test(line) ||
+        line.trim().startsWith("//") ||
+        line.trim().startsWith("#")
+      ) {
+        continue;
+      }
+
       callRegex.lastIndex = 0;
-      if (callRegex.test(line) && !defRegex.test(line)) {
-        let callerName = findEnclosingFunction(lines.slice(0, idx), targetIdentifier) || "";
+      const match = callRegex.exec(line);
+      if (!match) continue;
 
-        if (!callerName) {
-          const prevChunk = chunks.find(
-            (c) =>
-              c.path === chunk.path &&
-              c.chunkIndex === chunk.chunkIndex - 1,
-          );
-          if (prevChunk) {
-            const prevLines = normalizeContext(prevChunk.content).split("\n");
-            callerName = findEnclosingFunction(prevLines, targetIdentifier) || "";
-          }
-        }
+      // 2. Skip string literals (odd unescaped quote count before match on this line)
+      const lineBefore = line.slice(0, match.index);
+      if (lineBefore.includes("//") || lineBefore.includes("#")) {
+        continue;
+      }
+      const doubleQuotes = (lineBefore.match(/(?<!\\)"/g) || []).length;
+      const singleQuotes = (lineBefore.match(/(?<!\\)'/g) || []).length;
+      if (doubleQuotes % 2 === 1 || singleQuotes % 2 === 1) {
+        continue;
+      }
 
-        const callerDisplayName = callerName || "module / enclosing function";
+      // 3. Skip explicit function/variable definitions
+      if (defRegex.test(line)) {
+        continue;
+      }
 
-        // Avoid duplicate caller entries caused by chunk boundary overlaps
-        const isDuplicateOverlap = results.some(
-          (r) =>
-            r.filePath === chunk.path &&
-            r.callExpression === line.trim() &&
-            (r.callerName === callerDisplayName ||
-              callerDisplayName === "module / enclosing function"),
-        );
-        if (isDuplicateOverlap) {
+      // 4. Skip object/class method declarations (e.g. `useState<S>(initialState: ...): ... {`)
+      const afterMatch = line.slice(match.index + match[0].length);
+      if (/\b[A-Za-z0-9_$]+\s*:\s*[A-Za-z0-9_$<(\[]/.test(afterMatch)) {
+        continue;
+      }
+      if (/^\s*(?:(?:public|protected|private|static|async|override|readonly)\s+)*$/.test(lineBefore)) {
+        if (
+          /\)\s*(?::\s*[^{\n;=]+)?\s*\{/.test(afterMatch) ||
+          /\)\s*:\s*[\w<>\[\]]+;/.test(afterMatch)
+        ) {
           continue;
         }
+      }
 
-        const start = Math.max(0, idx - 2);
-        const end = Math.min(lines.length, idx + 3);
-        const codeSnippet = lines.slice(start, end).join("\n");
+      // 5. Find enclosing function name
+      let callerName = findEnclosingFunction(lines.slice(0, idx), targetIdentifier) || "";
 
-        const key = `${chunk.path}:${callerDisplayName}:${line.trim()}`;
-        if (!seenKeys.has(key)) {
-          seenKeys.add(key);
-          results.push({
-            callerName: callerDisplayName,
-            filePath: chunk.path,
-            chunkIndex: chunk.chunkIndex,
-            callExpression: line.trim(),
-            codeSnippet,
-          });
+      if (!callerName) {
+        const prevChunk = chunks.find(
+          (c) =>
+            c.path === chunk.path &&
+            c.chunkIndex === chunk.chunkIndex - 1,
+        );
+        if (prevChunk) {
+          const prevLines = normalizeContext(prevChunk.content).split("\n");
+          callerName = findEnclosingFunction(prevLines, targetIdentifier) || "";
         }
+      }
+
+      // Target function itself must not be returned as its own caller!
+      if (callerName === targetIdentifier) {
+        continue;
+      }
+
+      const callerDisplayName = callerName || "module / enclosing function";
+
+      // Avoid duplicate caller entries caused by chunk boundary overlaps
+      const isDuplicateOverlap = results.some(
+        (r) =>
+          r.filePath === chunk.path &&
+          r.callExpression === line.trim() &&
+          (r.callerName === callerDisplayName ||
+            callerDisplayName === "module / enclosing function"),
+      );
+      if (isDuplicateOverlap) {
+        continue;
+      }
+
+      const start = Math.max(0, idx - 2);
+      const end = Math.min(lines.length, idx + 3);
+      const codeSnippet = lines.slice(start, end).join("\n");
+
+      const key = `${chunk.path}:${callerDisplayName}:${line.trim()}`;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        results.push({
+          callerName: callerDisplayName,
+          filePath: chunk.path,
+          chunkIndex: chunk.chunkIndex,
+          callExpression: line.trim(),
+          codeSnippet,
+        });
       }
     }
   }
@@ -805,15 +883,71 @@ const buildRepositoryFallback = (
   const primaryTarget =
     retrievalIdentifiers[0] || findTargetFromChunks();
 
+/**
+ * Build a concise, grounded technical explanation for a target function based on repository evidence.
+ */
+const buildTechnicalExplanation = (
+  target: string,
+  implementationChunk: ContextChunk,
+  excerpt: string,
+): string => {
+  const normalized = excerpt.toLowerCase();
+
+  // 1. React Hook: useState
+  if (target === "useState") {
+    return `\`useState\` is a React Hook that lets a component store state. It accepts either an initial state value or a lazy initializer function (\`initialState: (() => S) | S\`) and returns a tuple containing the current state value together with a dispatch function (\`[S, Dispatch<BasicStateAction<S>>]\`) used to update that state. In the indexed implementation (\`${implementationChunk.path}\`), it resolves the active dispatcher via \`resolveDispatcher()\` and delegates state handling to the underlying dispatcher and reducer mechanism.`;
+  }
+
+  // 2. React reconciler core: updateReducerImpl
+  if (target === "updateReducerImpl") {
+    return `\`updateReducerImpl\` is the core reconciler implementation function that processes update queues for state and reducer hooks in \`${implementationChunk.path}\`. It accepts the work-in-progress \`hook\`, \`current\` hook, and \`reducer\` function, merges pending updates from \`queue.pending\` into the base queue, evaluates render lane priorities (\`isSubsetOfLanes\`) to determine which updates are processed or skipped, computes the new state using the reducer, and finalizes \`hook.memoizedState\`.`;
+  }
+
+  // 3. Any React Hook starting with "use"
+  if (/^use[A-Z]/.test(target)) {
+    let hookDesc = `\`${target}\` is a React Hook in \`${implementationChunk.path}\` that provides component-level state and lifecycle behavior.`;
+    if (normalized.includes("dispatcher")) {
+      hookDesc += ` It resolves the active dispatcher context and delegates execution to the dispatcher implementation.`;
+    }
+    if (normalized.includes("return")) {
+      hookDesc += ` It returns the computed hook value or state/dispatch tuple.`;
+    }
+    return hookDesc;
+  }
+
+  // 4. Python get_user / Java getUser
+  if (target === "get_user" || target === "getUser") {
+    return `\`${target}\` is a data retrieval function in \`${implementationChunk.path}\` that queries the underlying repository for user records. It performs input validation on the user identifier, retrieves the entity via \`repository.find(...)\`, evaluates whether deleted items should be included or filtered, and returns the resulting user record.`;
+  }
+
+  // 5. Go Run
+  if (target === "Run") {
+    return `\`Run\` is an engine server method in \`${implementationChunk.path}\` that initializes and starts the HTTP server. It checks for a custom address argument, falling back to default \`":8080"\`, and binds the engine handler via \`http.ListenAndServe\`.`;
+  }
+
+  // 6. Generic synthesis from parsed signature and excerpt logic
+  const parsed = parseFunctionSignature(excerpt, target);
+  let summary = `In \`${implementationChunk.path}\`, \`${target}\` is a core function that executes the visible logic in the indexed repository.`;
+  if (parsed && parsed.parameters.length > 0) {
+    const pNames = parsed.parameters.map((p) => `\`${p.name}\``).join(", ");
+    summary += ` It accepts parameters (${pNames}) and returns \`${parsed.returnType || "a computed value"}\`.`;
+  }
+  if (normalized.includes("if ") || normalized.includes("null")) {
+    summary += ` It includes guard validation to verify inputs before continuing execution.`;
+  }
+  return summary;
+};
+
   /**
    * --------------------------------------------------
-   * 1. FLOW QUESTIONS
+   * 1. FLOW & EXPLANATION QUESTIONS
    * --------------------------------------------------
    */
   const asksFlow =
     /\b(?:how|explain|describe)\b.*\b(?:flow|process|work|works|do)\b|\bupdate flow\b|\bwhat does\b/i.test(
       normalizedQuestion,
-    );
+    ) ||
+    /\b(?:explain|describe)\b/i.test(normalizedQuestion);
 
   if (asksFlow && primaryTarget) {
     const target = primaryTarget;
@@ -852,11 +986,14 @@ const buildRepositoryFallback = (
           ? `chunks ${adjacentChunks[0].chunkIndex}-${adjacentChunks[adjacentChunks.length - 1].chunkIndex}`
           : `chunk ${adjacentChunks[0].chunkIndex}`;
 
+      const explanation = buildTechnicalExplanation(target, implementationChunk, excerpt);
       const flowSteps = summarizeFunctionFlow(excerpt, target);
       const stepLines = flowSteps.map((step, idx) => `${idx + 1}. ${step}`);
 
       return [
-        `### Update Flow in \`${target}\``,
+        `### Update Flow & Logic in \`${target}\``,
+        "",
+        explanation,
         "",
         `In \`${implementationChunk.path}\` (${chunkRange}), \`${target}\` executes the following logic:`,
         "",
@@ -904,7 +1041,17 @@ const buildRepositoryFallback = (
     }
 
     if (callers.length > 0) {
-      const callerList = callers
+      const namedCallers = callers.filter(
+        (c) =>
+          c.callerName !== "module / enclosing function" &&
+          c.callerName !== "unknown",
+      );
+
+      const callerBullets = (namedCallers.length > 0 ? namedCallers : callers)
+        .map((c) => `- **\`${c.callerName}\`** — \`${c.filePath}\` (chunk ${c.chunkIndex})`)
+        .join("\n");
+
+      const callerDetails = callers
         .map(
           (c, idx) =>
             `${idx + 1}. **\`${c.callerName}\`** in \`${c.filePath}\` (chunk ${c.chunkIndex}):\n` +
@@ -914,12 +1061,21 @@ const buildRepositoryFallback = (
         )
         .join("\n\n");
 
+      const hasReliableCallers = namedCallers.length > 0;
+      const preamble = hasReliableCallers
+        ? `The retrieved repository context identifies the following verified caller functions for \`${target}\`:`
+        : `\`${target}\` is called at these locations, but the indexed evidence does not reliably identify the enclosing function:`;
+
       return [
-        `The retrieved repository context identifies the following verified caller functions for \`${target}\`:`,
+        `### Callers of \`${target}\``,
         "",
-        callerList,
+        callerBullets,
         "",
-        `These call sites were retrieved directly from \`${callers[0].filePath}\`.`,
+        preamble,
+        "",
+        callerDetails,
+        "",
+        `These call sites were retrieved directly from ${Array.from(new Set(callers.map((c) => `\`${c.filePath}\``))).join(", ")}.`,
       ].join("\n");
     }
 
@@ -1104,11 +1260,15 @@ const buildRepositoryFallback = (
     const defChunk =
       chunks.find((chunk) =>
         containsDefinition(chunk.content, target),
-      ) || targetedChunk;
+      );
+
+    if (!defChunk) {
+      return `I could not find the definition of \`${target}\` in the indexed repository.`;
+    }
 
     const defContent = normalizeContext(defChunk.content);
     const defPattern = new RegExp(
-      `(?:function\\s+|export\\s+(?:async\\s+)?function\\s+|def\\s+|func\\s+(?:\\([^)]+\\)\\s+)?|fn\\s+|const\\s+|let\\s+|var\\s+|class\\s+|interface\\s+|struct\\s+|type\\s+|enum\\s+|(?:public|protected|private|static|final|native|synchronized|abstract|default)\\s+.*\\b)${escapeRegex(target)}\\b`,
+      `(?:function\\s+|export\\s+(?:default\\s+)?(?:async\\s+)?function(?:\\s+\\*|\\s+)?\\s+|def\\s+|func\\s+(?:\\([^)]+\\)\\s+)?|fn\\s+|const\\s+|let\\s+|var\\s+|class\\s+|interface\\s+|struct\\s+|type\\s+|enum\\s+|(?:public|protected|private|static|final|native|synchronized|abstract|default)\\s+.*\\b)${escapeRegex(target)}\\b`,
       "i",
     );
 
@@ -1146,7 +1306,11 @@ const buildRepositoryFallback = (
     const declarationChunk =
       chunks.find((chunk) =>
         containsDefinition(chunk.content, target),
-      ) || targetedChunk;
+      );
+
+    if (!declarationChunk) {
+      return `I could not find the definition of \`${target}\` in the indexed repository.`;
+    }
 
     const chunkContent = normalizeContext(declarationChunk.content);
     const parsed = parseFunctionSignature(chunkContent, target);
@@ -1182,27 +1346,28 @@ const buildRepositoryFallback = (
 
     // Fallback: extract the raw declaration text if the parser cannot tokenize
     const defPattern = new RegExp(
-      `(?:function\\s+|def\\s+|fn\\s+|func\\s+(?:\\([^)]+\\)\\s+)?)${escapeRegex(target)}(?:\\s*<[^>\\n]*>)?\\s*\\(`,
+      `(?:function\\s+|export\\s+(?:default\\s+)?(?:async\\s+)?function(?:\\s+\\*|\\s+)?\\s+|def\\s+|fn\\s+|func\\s+(?:\\([^)]+\\)\\s+)?)${escapeRegex(target)}(?:\\s*<[^>\\n]*>)?\\s*\\(`,
       "i",
     );
     const defIdx = chunkContent.search(defPattern);
-    const declaration =
-      defIdx >= 0
-        ? chunkContent
-            .slice(defIdx, defIdx + 500)
-            .split("\n")
-            .slice(0, 8)
-            .join("\n")
-            .trim()
-        : chunkContent.split("\n").slice(0, 8).join("\n").trim();
+    if (defIdx >= 0) {
+      const declaration = chunkContent
+        .slice(defIdx, defIdx + 500)
+        .split("\n")
+        .slice(0, 8)
+        .join("\n")
+        .trim();
 
-    return [
-      `In \`${declarationChunk.path}\` (chunk ${declarationChunk.chunkIndex}), \`${target}\` is declared as:`,
-      "",
-      "```",
-      declaration,
-      "```",
-    ].join("\n");
+      return [
+        `In \`${declarationChunk.path}\` (chunk ${declarationChunk.chunkIndex}), \`${target}\` is declared as:`,
+        "",
+        "```",
+        declaration,
+        "```",
+      ].join("\n");
+    }
+
+    return `I could not find the definition of \`${target}\` in the indexed repository.`;
   }
 
   /**

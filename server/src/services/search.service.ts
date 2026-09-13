@@ -19,6 +19,8 @@ export interface SearchResult {
   score: number;
   isPrimary: boolean;
   sourceScore: number;
+  /** True cosine similarity bounded in [-1, 1] */
+  similarity?: number;
 }
 
 type VectorDocument = Omit<
@@ -339,39 +341,56 @@ const detectIntent = (
     return "skipped-update";
   }
 
+  // 1. Explicit caller / call-site intent takes top priority
   if (
-    /\bwhere\b.*\b(?:defined|definition|implemented|implementation)\b/i.test(
-      normalized,
-    ) ||
-    /\b(?:definition|implementation)\b/i.test(
-      normalized,
-    )
-  ) {
-    return "definition";
-  }
-
-  if (
-    /\b(?:who|what|where)\b.*\b(?:called|calls|call|used|uses|usage|invoked|invokes|invocation)\b/i.test(
+    /\b(?:who|what|where|which|list|find|show)\b.*\b(?:called|calls|call|callers?|call sites?|used|uses|usage|usages?|invoked|invokes|invocation)\b/i.test(
       normalized,
     ) ||
     /\b(?:callers?|call sites?|usages?)\b/i.test(
+      normalized,
+    ) ||
+    /\b(?:who|which functions?|what functions?)\b.*\b(?:call|calls|invoke|invokes|use|uses)\b/i.test(
       normalized,
     )
   ) {
     return "call-site";
   }
 
+  // 2. Explicit definition queries
   if (
-    /\b(?:parameters?|arguments?)\b/i.test(
+    /\b(?:where|how)\b.*\b(?:defined|definition|implemented|implementation|declared|declaration)\b/i.test(
+      normalized,
+    ) ||
+    /\b(?:definition|implementation|declaration)\b/i.test(
+      normalized,
+    )
+  ) {
+    return "definition";
+  }
+
+  // 3. Parameter / signature intent
+  if (
+    /\b(?:parameters?|arguments?|props?|args?|signature)\b/i.test(
       normalized,
     ) &&
-    /\b(?:what|which|does|accept|accepts|takes?|are)\b/i.test(
+    /\b(?:what|which|does|accept|accepts|takes?|are|have|receive|receives)\b/i.test(
       normalized,
     )
   ) {
     return "parameters";
   }
 
+  // 4. Explanation / Flow intent
+  if (
+    /\b(?:explain|describe)\b/i.test(normalized) ||
+    /\bwhat does\b.*\bdo\b/i.test(normalized) ||
+    /\b(?:how does|how do|how)\b.*\b(?:work|works|flow|process|processes|processed)\b/i.test(normalized) ||
+    /\bupdate flow\b/i.test(normalized)
+  ) {
+    return "flow";
+  }
+
+  // 5. Branch / Condition intent
   if (
     /\b(?:when|if|after)\b.*\b(?:null|undefined|empty|false|true|skipped|skip|priority)\b/i.test(
       normalized,
@@ -383,18 +402,13 @@ const detectIntent = (
     return "branch";
   }
 
+  // 6. Implicit definition queries (e.g. "Where is X?", "Where are X?")
   if (
-    /\b(?:how does|how do|how)\b.*\b(?:work|works|flow|process|processes|processed)\b/i.test(
-      normalized,
-    ) ||
-    /\b(?:explain|describe)\b.*\b(?:flow|process|execution)\b/i.test(
-      normalized,
-    ) ||
-    /\bupdate flow\b/i.test(
+    /\b(?:where is|where are)\b/i.test(
       normalized,
     )
   ) {
-    return "flow";
+    return "definition";
   }
 
   return "general";
@@ -448,7 +462,7 @@ export const containsDefinition = (
     ),
 
     regex(
-      String.raw`\bexport\s+(?:default\s+)?(?:async\s+)?function\s+${escaped}\b`,
+      String.raw`\bexport\s+(?:default\s+)?(?:async\s+)?function(?:\s+\*|\s+)?\s+${escaped}\b`,
       "i",
     ),
 
@@ -457,9 +471,21 @@ export const containsDefinition = (
       "i",
     ),
 
+    // Object / class method: foo(...) { or async foo(...) {
     regex(
-      String.raw`(?:^|[\n,{;])\s*(?:async\s+)?${escaped}\s*\(`,
-      "i",
+      String.raw`(?:^|[\n,;])\s*(?:(?:public|protected|private|static|async|override|readonly)\s+)*${escaped}(?:\s*<[^>\n]*>)?\s*\([\s\S]{0,400}?\)\s*(?::\s*[^{\n=]+)?\s*\{`,
+      "m",
+    ),
+
+    // Method or property in interface/type: foo(...): Type
+    regex(
+      String.raw`(?:^|[\n,;])\s*${escaped}\s*(?:<[^>\n]*>)?\s*\([\s\S]{0,400}?\)\s*:\s*[\w<>\[\]]+`,
+      "m",
+    ),
+
+    regex(
+      String.raw`\b(?:export\s+)?(?:const|let|var)\s+${escaped}\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>`,
+      "is",
     ),
 
     regex(
@@ -527,9 +553,9 @@ export const containsCallSite = (
     return false;
   }
 
-  const definitionPattern =
+  const explicitDefPattern =
     regex(
-      String.raw`\b(?:function\s+${escaped}|export\s+(?:default\s+)?(?:async\s+)?function\s+${escaped}|(?:const|let|var)\s+${escaped}\s*=|def\s+${escaped}\s*\(|func\s+(?:\([^)]+\)\s+)?${escaped}\s*(?:\(|\[)|fn\s+${escaped}\s*(?:\(|<)|(?:public|protected|private|static|final|native|synchronized|abstract|default)\s+.*?\b${escaped}\s*\()`,
+      String.raw`\b(?:function|export\s+(?:default\s+)?(?:async\s+)?function(?:\s+\*|\s+)?|(?:const|let|var)|def|func(?:\s*\([^)]+\))?|fn|class|interface|type|struct|enum)\s+$`,
       "i",
     );
 
@@ -537,20 +563,65 @@ export const containsCallSite = (
     const index =
       match.index ?? 0;
 
-    const surrounding =
-      content.slice(
-        Math.max(0, index - 80),
-        Math.min(
-          content.length,
-          index + identifier.length + 40,
-        ),
-      );
-
+    // 1. Skip if within a comment line or preceded by comment markers
+    const lineStart = content.lastIndexOf("\n", index) + 1;
+    const lineBefore = content.slice(lineStart, index);
     if (
-      definitionPattern.test(
-        surrounding,
-      )
+      /^\s*(?:\/\/|\*|\/\*|#)/.test(lineBefore) ||
+      lineBefore.includes("//") ||
+      lineBefore.includes("#")
     ) {
+      continue;
+    }
+
+    // 2. Skip string literals (odd number of unescaped quotes on the line)
+    const doubleQuotes = (lineBefore.match(/(?<!\\)"/g) || []).length;
+    const singleQuotes = (lineBefore.match(/(?<!\\)'/g) || []).length;
+    if (doubleQuotes % 2 === 1 || singleQuotes % 2 === 1) {
+      continue;
+    }
+
+    // 3. Skip explicit function/variable/class definitions
+    const surroundingBefore = content.slice(Math.max(0, index - 100), index);
+    if (explicitDefPattern.test(surroundingBefore)) {
+      continue;
+    }
+
+    // 4. Skip object/class method declarations
+    // e.g. `useState<S>(initialState: (() => S) | S): ... {` or `foo(): ReturnType;`
+    const afterCall = content.slice(
+      index + match[0].length,
+      Math.min(content.length, index + match[0].length + 400),
+    );
+    const paramText = afterCall.slice(
+      0,
+      afterCall.indexOf(")") > -1 ? afterCall.indexOf(")") : 150,
+    );
+    if (/\b[A-Za-z0-9_$]+\s*:\s*[A-Za-z0-9_$<(\[]/.test(paramText)) {
+      continue;
+    }
+    if (/^\s*(?:(?:public|protected|private|static|async|override|readonly)\s+)*$/.test(lineBefore)) {
+      if (
+        /^[\s\S]*?\)\s*(?::\s*[^{\n;=]+)?\s*\{/.test(afterCall) ||
+        /^[\s\S]*?\)\s*:\s*[\w<>\[\]]+;/.test(afterCall)
+      ) {
+        continue;
+      }
+    }
+
+    // 5. Exclude target's own definition body
+    const linesBefore = content.slice(0, lineStart).split("\n");
+    let enclosingName: string | null = null;
+    for (let i = linesBefore.length - 1; i >= 0; i--) {
+      const l = linesBefore[i];
+      const fnMatch = l.match(/(?:export\s+)?(?:async\s+)?function\s+([A-Za-z0-9_$]+)/);
+      if (fnMatch) { enclosingName = fnMatch[1]; break; }
+      const arrowMatch = l.match(/(?:export\s+)?(?:const|let|var)\s+([A-Za-z0-9_$]+)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z0-9_$]+)\s*=>/);
+      if (arrowMatch) { enclosingName = arrowMatch[1]; break; }
+      const defMatch = l.match(/^\s*def\s+([A-Za-z0-9_]+)\s*\(/);
+      if (defMatch) { enclosingName = defMatch[1]; break; }
+    }
+    if (enclosingName === identifier) {
       continue;
     }
 
@@ -815,6 +886,42 @@ const getIntentAdjustment = (
         )
       ) {
         adjustment += 0.80;
+
+        /**
+         * Canonical public API preference:
+         *
+         * When a symbol like `useState` is defined in BOTH a public API
+         * file (e.g. packages/react/src/ReactHooks.js) and an internal
+         * implementation file (e.g. packages/react-reconciler/src/…),
+         * we must strongly prefer the public API source as the primary
+         * definition result.
+         *
+         * Public API paths follow the pattern `packages/<pkg>/src/` where
+         * `<pkg>` does NOT contain a dash-prefixed subdirectory
+         * (e.g. "react", "react-dom") vs internal paths like
+         * "react-reconciler", "react-server", "react-debug-tools".
+         */
+        const canonicalApiBoost = (() => {
+          // Prefer "packages/react/src/" — the canonical public exports file
+          if (
+            normalizedPath.includes("packages/react/src/")
+          ) {
+            return 1.20;
+          }
+
+          // Also prefer other top-level public packages over internal ones
+          if (
+            /packages\/(?!react-reconciler|react-server|react-debug-tools|react-devtools|react-refresh|react-cache|react-is|react-flight|react-noop|react-mcp)[^/]+\/src\//i.test(
+              normalizedPath,
+            )
+          ) {
+            return 0.60;
+          }
+
+          return 0;
+        })();
+
+        adjustment += canonicalApiBoost;
       }
     }
   }
@@ -822,30 +929,17 @@ const getIntentAdjustment = (
   if (
     intent === "call-site"
   ) {
-    for (
-      const identifier of identifiers
-    ) {
-      if (
-        containsCallSite(
-          content,
-          identifier,
-        )
-      ) {
-        adjustment += 0.60;
-      }
-    }
+    const hasCallSite = identifiers.some((identifier) =>
+      containsCallSite(content, identifier),
+    );
+    const hasDefinition = identifiers.some((identifier) =>
+      containsDefinition(content, identifier),
+    );
 
-    const hasDefinition =
-      identifiers.some(
-        (identifier) =>
-          containsDefinition(
-            content,
-            identifier,
-          ),
-      );
-
-    if (hasDefinition) {
-      adjustment -= 0.30;
+    if (hasCallSite) {
+      adjustment += 1.20;
+    } else if (hasDefinition) {
+      adjustment -= 1.00;
     }
   }
 
@@ -1170,7 +1264,7 @@ const getEvidenceBoost = (
           ),
       )
     ) {
-      boost += 0.30;
+      boost += 0.80;
     }
   }
 
@@ -1466,6 +1560,7 @@ export const searchRepository = async (
         ...result,
         score: adjustedScore,
         sourceScore: result.score,
+        similarity: (result as any).similarity ?? (result as any).rawScore ?? result.score,
         isPrimary: true,
       },
     );
@@ -1585,6 +1680,8 @@ export const searchRepository = async (
           sourceScore:
             existing?.sourceScore ??
             0,
+          similarity:
+            (evidence as any).similarity ?? existing?.similarity ?? 0,
           isPrimary: true,
         },
       );
@@ -1736,29 +1833,35 @@ export const searchRepository = async (
       score: primary.score,
       isPrimary: true,
       sourceScore: primary.sourceScore || primary.score,
+      similarity: primary.similarity,
     });
 
     /**
      * Flow questions need a wider forward source-order window.
      * Skipped-update and branch questions need 1 neighbor.
-     * Call-site questions only need the caller chunk itself.
+     * Call-site questions include only the PREVIOUS neighbor chunk so that
+     * extractCallers can identify the enclosing function name when a caller
+     * chunk begins mid-function body (the function signature is in N-1).
      */
     const neighborDistance =
       intent === "flow" && flowDefinitions.length > 0
         ? FLOW_NEIGHBOR_DISTANCE
-        : intent === "call-site"
-          ? 0
-          : 1;
+        : 1;
+
+    // For call-site, we only want the PREVIOUS neighbor (not next)
+    // to avoid including unrelated forward context.
+    const includeNextNeighbor = intent !== "call-site";
 
     for (
       let distance = 1;
       distance <= neighborDistance;
       distance++
     ) {
-      for (const neighborIndex of [
-        primary.chunkIndex - distance,
-        primary.chunkIndex + distance,
-      ]) {
+      const neighborIndices = [primary.chunkIndex - distance];
+      if (includeNextNeighbor) {
+        neighborIndices.push(primary.chunkIndex + distance);
+      }
+      for (const neighborIndex of neighborIndices) {
         const neighbor = allVectors.find(
           (document) =>
             document.path === primary.path &&
@@ -1774,6 +1877,7 @@ export const searchRepository = async (
             isPrimary: false,
             sourceScore:
               primary.sourceScore || primary.score,
+            similarity: (neighbor as any).similarity ?? primary.similarity,
           });
         }
       }
@@ -1818,7 +1922,9 @@ export const searchRepository = async (
   } else if (intent === "flow") {
     maxSources = Math.min(resultLimit, 3);
   } else if (intent === "call-site") {
-    maxSources = Math.min(resultLimit, 5);
+    // Callers + previous-neighbor chunks (for enclosing function identification)
+    // so allow up to 2× the limit.
+    maxSources = Math.min(resultLimit * 2, 10);
   } else {
     maxSources = Math.min(resultLimit, 5);
   }
@@ -1833,6 +1939,13 @@ export const searchRepository = async (
   finalResults.sort((a, b) => {
     if (a.path !== b.path) {
       return a.path.localeCompare(b.path);
+    }
+
+    // Within the same file, primary evidence comes first.
+    // This ensures sources[0] is the actual definition/caller chunk rather
+    // than a neighbor chunk that happens to have a lower chunk index.
+    if (a.isPrimary !== b.isPrimary) {
+      return a.isPrimary ? -1 : 1;
     }
 
     return a.chunkIndex - b.chunkIndex;

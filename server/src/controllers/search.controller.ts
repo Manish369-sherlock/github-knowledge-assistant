@@ -138,6 +138,8 @@ export const searchRepositoryController =
             score: result.score,
             sourceScore:
               result.sourceScore,
+            similarity:
+              result.similarity ?? result.sourceScore,
             isPrimary:
               result.isPrimary,
           })
